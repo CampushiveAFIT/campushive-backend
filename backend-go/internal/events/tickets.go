@@ -158,8 +158,8 @@ func (s *TicketsService) Register(ctx context.Context, viewerID, eventID string)
 			ticketID = uuid.NewString()
 			_, err = tx.Exec(ctx, `
 				INSERT INTO "Ticket" (
-					"id", "eventId", "userId", "ticketCode", "status", "registeredAt", "createdAt"
-				) VALUES ($1, $2, $3, $4, 'ACTIVE', $5, $5)`,
+					"id", "eventId", "userId", "ticketCode", "status", "registeredAt", "createdAt", "updatedAt"
+				) VALUES ($1, $2, $3, $4, 'ACTIVE', $5, $5, $5)`,
 				ticketID, eventID, viewerID, code, now)
 			if err != nil {
 				if database.IsUniqueViolation(err) {
