@@ -7,8 +7,8 @@ import (
 
 	"campus-hive/backend-go/internal/database"
 	"campus-hive/backend-go/internal/httpx"
-
 	"campus-hive/backend-go/internal/identity"
+
 	"github.com/go-chi/chi/v5"
 )
 
@@ -18,8 +18,8 @@ type Handler struct {
 }
 
 // NewHandler constructs a Handler.
-func NewHandler(db *database.DB) *Handler {
-	return &Handler{service: NewService(db)}
+func NewHandler(db *database.DB, rt Emitter) *Handler {
+	return &Handler{service: NewService(db).WithRealtime(rt)}
 }
 
 // Register wires the notification routes onto router.

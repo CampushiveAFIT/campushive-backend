@@ -2,6 +2,7 @@ package notifications
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,18 +11,32 @@ import (
 	"campus-hive/backend-go/internal/database"
 	"campus-hive/backend-go/internal/httpx"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
 // Service handles notification business logic.
 type Service struct {
-	db  *database.DB
-	now func() time.Time
+	db       *database.DB
+	now      func() time.Time
+	realtime Emitter
+}
+
+// Emitter is the interface for emitting realtime events.
+type Emitter interface {
+	EmitToUser(userID string, payload any)
 }
 
 // NewService constructs a Service.
 func NewService(db *database.DB) *Service {
 	return &Service{db: db, now: time.Now}
+}
+
+// WithRealtime sets the realtime emitter for emitting notifications.
+// Returns the service for chaining.
+func (s *Service) WithRealtime(rt Emitter) *Service {
+	s.realtime = rt
+	return s
 }
 
 // defaultPrefs returns the default preference view (no row in DB yet).
@@ -45,6 +60,71 @@ func scanNotification(row interface{ Scan(...any) error }) (notificationRow, err
 		&nr.ActorID, &nr.ActorName, &nr.ActorAvatar,
 	)
 	return nr, err
+}
+
+// CreateInput holds the data needed to create a notification.
+type CreateInput struct {
+	RecipientID string
+	ActorID     *string
+	Type        string
+	Title       string
+	Body        *string
+	Data        json.RawMessage
+	DedupeKey   string
+}
+
+// Create creates a notification and emits a realtime event.
+// Best-effort realtime delivery: logs warning on failure, doesn't fail the creation.
+func (s *Service) Create(ctx context.Context, input CreateInput) (NotificationView, error) {
+	now := s.now()
+	id := uuid.NewString()
+
+	_, err := s.db.Pool.Exec(ctx,
+		`INSERT INTO "Notification" ("id","recipientId","actorId","type","title","body","data","isRead","createdAt","dedupeKey")
+		VALUES ($1,$2,$3,$4,$5,$6,$7,false,$8,$9)
+		ON CONFLICT ("dedupeKey") DO NOTHING`,
+		id, input.RecipientID, input.ActorID, input.Type, input.Title, input.Body, input.Data, now, input.DedupeKey)
+	if err != nil {
+		return NotificationView{}, fmt.Errorf("create notification: %w", err)
+	}
+
+	// Fetch the created notification with actor join
+	var nr notificationRow
+	err = s.db.Pool.QueryRow(ctx,
+		`SELECT `+notificationColumns+`
+		FROM "Notification" n
+		LEFT JOIN "User" u ON u."id" = n."actorId"
+		WHERE n."id" = $1`, id).Scan(
+		&nr.ID, &nr.Type, &nr.Title, &nr.Body, &nr.Data, &nr.IsRead, &nr.ReadAt, &nr.CreatedAt,
+		&nr.ActorID, &nr.ActorName, &nr.ActorAvatar)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Notification was not created due to dedupeKey conflict
+			// Fetch existing notification
+			err = s.db.Pool.QueryRow(ctx,
+				`SELECT `+notificationColumns+`
+				FROM "Notification" n
+				LEFT JOIN "User" u ON u."id" = n."actorId"
+				WHERE n."dedupeKey" = $1`, input.DedupeKey).Scan(
+				&nr.ID, &nr.Type, &nr.Title, &nr.Body, &nr.Data, &nr.IsRead, &nr.ReadAt, &nr.CreatedAt,
+				&nr.ActorID, &nr.ActorName, &nr.ActorAvatar)
+			if err != nil {
+				return NotificationView{}, fmt.Errorf("fetch existing notification: %w", err)
+			}
+			// Return existing notification without emitting (already emitted on first create)
+			return toNotificationView(nr), nil
+		}
+		return NotificationView{}, fmt.Errorf("fetch created notification: %w", err)
+	}
+
+	view := toNotificationView(nr)
+
+	// Emit realtime notification (best-effort)
+	if s.realtime != nil {
+		s.realtime.EmitToUser(input.RecipientID, view)
+	}
+
+	return view, nil
 }
 
 // List returns a cursor-paginated list of notifications for viewerID.

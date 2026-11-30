@@ -7,6 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"campus-hive/backend-go/internal/auth"
 	"campus-hive/backend-go/internal/config"
 	"campus-hive/backend-go/internal/database"
 	"campus-hive/backend-go/internal/httpserver"
@@ -14,6 +15,7 @@ import (
 	"campus-hive/backend-go/internal/migrations"
 	"campus-hive/backend-go/internal/ratelimit"
 	"campus-hive/backend-go/internal/redisx"
+	"campus-hive/backend-go/internal/realtime"
 )
 
 func main() {
@@ -62,6 +64,12 @@ func run() error {
 
 	limiter := ratelimit.New(redisClient.Redis(), logger)
 
+	// Create token service for JWT verification
+	tokenService := auth.NewTokenService(cfg.JWT)
+
+	// Create realtime (Socket.IO) server
+	realtimeServer := realtime.NewServer(cfg, tokenService, logger)
+
 	server := httpserver.New(httpserver.Options{
 		Config:         cfg,
 		Logger:         logger,
@@ -69,7 +77,11 @@ func run() error {
 		Redis:          redisClient,
 		Limiter:        limiter,
 		RegisterRoutes: registerRoutes,
+		Realtime:       realtimeServer,
 	})
+
+	// Start realtime server background goroutine
+	go realtimeServer.Start(rootCtx)
 
 	return server.Run(rootCtx)
 }

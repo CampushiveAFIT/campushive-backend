@@ -13,6 +13,7 @@ type NotificationActor struct {
 }
 
 // NotificationView is the public projection of a Notification row.
+// Also used as the realtime payload for notification.created events.
 type NotificationView struct {
 	ID        string             `json:"id"`
 	Type      string             `json:"type"`

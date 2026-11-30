@@ -16,6 +16,7 @@ import (
 	"campus-hive/backend-go/internal/openapi"
 	"campus-hive/backend-go/internal/ratelimit"
 	"campus-hive/backend-go/internal/redisx"
+	"campus-hive/backend-go/internal/realtime"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -36,23 +37,26 @@ type Options struct {
 	Redis          *redisx.Client
 	Limiter        *ratelimit.Limiter
 	RegisterRoutes func(api chi.Router, deps Dependencies, document *openapi.Document)
+	Realtime       realtime.Emitter // Optional realtime (Socket.IO) emitter
 }
 
 type Dependencies struct {
-	Config  config.Config
-	Logger  *slog.Logger
-	DB      *database.DB
-	Redis   *redisx.Client
-	Limiter *ratelimit.Limiter
+	Config   config.Config
+	Logger   *slog.Logger
+	DB       *database.DB
+	Redis    *redisx.Client
+	Limiter  *ratelimit.Limiter
+	Realtime realtime.Emitter
 }
 
 type Server struct {
-	cfg     config.Config
-	logger  *slog.Logger
-	router  *chi.Mux
-	docs    *openapi.Document
-	health  *HealthChecker
-	httpSrv *http.Server
+	cfg       config.Config
+	logger    *slog.Logger
+	router    *chi.Mux
+	docs      *openapi.Document
+	health    *HealthChecker
+	httpSrv   *http.Server
+	realtime  realtime.Emitter
 }
 
 func New(opts Options) *Server {
@@ -67,18 +71,24 @@ func New(opts Options) *Server {
 	router.Use(httpx.Recover)
 
 	srv := &Server{
-		cfg:    opts.Config,
-		logger: opts.Logger,
-		router: router,
+		cfg:      opts.Config,
+		logger:   opts.Logger,
+		router:   router,
 		docs: openapi.New(
 			"Campus Hive API",
 			"1.0",
 			"Campus Hive backend - university-centered social platform (Slices 1-6)",
 		),
-		health: &HealthChecker{env: opts.Config.NodeEnv, db: opts.DB, redis: opts.Redis},
+		health:   &HealthChecker{env: opts.Config.NodeEnv, db: opts.DB, redis: opts.Redis},
+		realtime: opts.Realtime,
 	}
 
 	router.Get("/healthz", srv.health.Handle)
+
+	// Mount realtime handler (Socket.IO) before API routes
+	if httpHandler, ok := srv.realtime.(http.Handler); ok {
+		router.Mount("/socket.io", httpHandler)
+	}
 
 	serveDocument := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -99,11 +109,12 @@ func New(opts Options) *Server {
 	api := chi.NewRouter()
 	if opts.RegisterRoutes != nil {
 		opts.RegisterRoutes(api, Dependencies{
-			Config:  opts.Config,
-			Logger:  opts.Logger,
-			DB:      opts.DB,
-			Redis:   opts.Redis,
-			Limiter: opts.Limiter,
+			Config:   opts.Config,
+			Logger:   opts.Logger,
+			DB:       opts.DB,
+			Redis:    opts.Redis,
+			Limiter:  opts.Limiter,
+			Realtime: opts.Realtime,
 		}, srv.docs)
 	}
 	router.Mount("/api/v1", api)

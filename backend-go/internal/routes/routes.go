@@ -31,7 +31,7 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	commHandler := communities.NewHandler(deps.DB)
 	graphHandler := graph.NewHandler(deps.DB)
 	postsHandler := posts.NewHandler(deps.DB)
-	notifHandler := notifications.NewHandler(deps.DB)
+	notifHandler := notifications.NewHandler(deps.DB, deps.Realtime)
 	msgHandler := messaging.NewHandler(deps.DB)
 	eventsHandler := events.NewHandler(deps.DB)
 	feedHandler := feed.NewHandler(deps.DB)
