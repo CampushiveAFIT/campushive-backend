@@ -572,6 +572,7 @@ func (s *Service) SendMessage(ctx context.Context, viewerID, conversationID, cli
 
 		msgID := uuid.New().String()
 		now := s.now()
+		eventID := uuid.New().String()
 
 		err = tx.QueryRow(ctx, `
 			INSERT INTO "Message" ("id","conversationId","senderId","clientMessageId","body","createdAt","updatedAt")
@@ -592,9 +593,9 @@ func (s *Service) SendMessage(ctx context.Context, viewerID, conversationID, cli
 			"conversationId": conversationID,
 		})
 		_, err = tx.Exec(ctx, `
-			INSERT INTO "DomainEvent" ("id","type","aggregateType","aggregateId","actorId","payload","status","attempts","availableAt","createdAt","processedAt")
-			VALUES (gen_random_uuid()::text, 'message.created', 'Message', $1, $2, $3::jsonb, 'PENDING', 0, NOW(), NOW(), NULL)`,
-			msgID, viewerID, string(payload),
+			INSERT INTO "DomainEvent" ("id","type","aggregateType","aggregateId","actorId","payload","status","attempts","availableAt","createdAt","updatedAt","processedAt")
+			VALUES ($1, 'message.created', 'Message', $2, $3, $4::jsonb, 'PENDING', 0, $5, $5, $5, NULL)`,
+			eventID, msgID, viewerID, string(payload), now,
 		)
 		if err != nil {
 			return fmt.Errorf("insert domain event: %w", err)
@@ -763,4 +764,180 @@ func (s *Service) MarkRead(ctx context.Context, viewerID, conversationID string)
 		Unread:         unread,
 		LastReadAt:     readAt,
 	}, nil
+}
+
+// ------------------------------------------------------------------ UpdateMessage
+
+// UpdateMessage updates a message body (sender only).
+func (s *Service) UpdateMessage(ctx context.Context, viewerID, messageID, body string) (MessageView, error) {
+	var m messageRow
+	err := s.db.Pool.QueryRow(ctx, `
+		SELECT "id","conversationId","senderId","clientMessageId","body","deletedAt","createdAt","updatedAt"
+		FROM "Message"
+		WHERE "id" = $1`, messageID,
+	).Scan(
+		&m.ID, &m.ConversationID, &m.SenderID, &m.ClientMessageID,
+		&m.Body, &m.DeletedAt, &m.CreatedAt, &m.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return MessageView{}, httpx.NewError(http.StatusNotFound, httpx.CodeNotFound, "Message not found.")
+		}
+		return MessageView{}, fmt.Errorf("get message: %w", err)
+	}
+
+	// 404 for missing, deleted, or foreign messages: no existence probing.
+	if m.DeletedAt != nil || m.SenderID != viewerID {
+		return MessageView{}, httpx.NewError(http.StatusNotFound, httpx.CodeNotFound, "Message not found.")
+	}
+
+	if err := s.membershipOrThrow(ctx, viewerID, m.ConversationID); err != nil {
+		return MessageView{}, err
+	}
+
+	now := s.now()
+	err = s.db.Pool.QueryRow(ctx, `
+		UPDATE "Message"
+		SET "body" = $2, "updatedAt" = $3
+		WHERE "id" = $1
+		RETURNING "id","conversationId","senderId","clientMessageId","body","deletedAt","createdAt","updatedAt"`,
+		messageID, body, now,
+	).Scan(
+		&m.ID, &m.ConversationID, &m.SenderID, &m.ClientMessageID,
+		&m.Body, &m.DeletedAt, &m.CreatedAt, &m.UpdatedAt,
+	)
+	if err != nil {
+		return MessageView{}, fmt.Errorf("update message: %w", err)
+	}
+
+	// Write DomainEvent outbox entry.
+	payload, _ := json.Marshal(map[string]string{
+		"messageId":      messageID,
+		"conversationId": m.ConversationID,
+	})
+	eventID := uuid.New().String()
+	_, err = s.db.Pool.Exec(ctx, `
+		INSERT INTO "DomainEvent" ("id","type","aggregateType","aggregateId","actorId","payload","status","attempts","availableAt","createdAt","updatedAt","processedAt")
+		VALUES ($1, 'message.updated', 'Message', $2, $3, $4::jsonb, 'PENDING', 0, $5, $5, $5, NULL)`,
+		eventID, messageID, viewerID, string(payload), now,
+	)
+	if err != nil {
+		return MessageView{}, fmt.Errorf("insert domain event: %w", err)
+	}
+
+	return toMessageView(m), nil
+}
+
+// ------------------------------------------------------------------ RemoveMessage
+
+// RemoveMessage soft-deletes a message (sender only, idempotent).
+func (s *Service) RemoveMessage(ctx context.Context, viewerID, messageID string) (bool, error) {
+	var m messageRow
+	err := s.db.Pool.QueryRow(ctx, `
+		SELECT "id","conversationId","senderId","clientMessageId","body","deletedAt","createdAt","updatedAt"
+		FROM "Message"
+		WHERE "id" = $1`, messageID,
+	).Scan(
+		&m.ID, &m.ConversationID, &m.SenderID, &m.ClientMessageID,
+		&m.Body, &m.DeletedAt, &m.CreatedAt, &m.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, httpx.NewError(http.StatusNotFound, httpx.CodeNotFound, "Message not found.")
+		}
+		return false, fmt.Errorf("get message: %w", err)
+	}
+
+	// 404 for missing, deleted, or foreign messages.
+	if m.SenderID != viewerID {
+		return false, httpx.NewError(http.StatusNotFound, httpx.CodeNotFound, "Message not found.")
+	}
+
+	if err := s.membershipOrThrow(ctx, viewerID, m.ConversationID); err != nil {
+		return false, err
+	}
+
+	// Repeated deletion is idempotent: the tombstone already stands.
+	if m.DeletedAt != nil {
+		return true, nil
+	}
+
+	now := s.now()
+	txErr := s.db.InTx(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE "Message"
+			SET "deletedAt" = $2, "updatedAt" = $2
+			WHERE "id" = $1`,
+			messageID, now,
+		)
+		if err != nil {
+			return fmt.Errorf("delete message: %w", err)
+		}
+
+		// Write DomainEvent outbox entry.
+		payload, _ := json.Marshal(map[string]string{
+			"messageId":      messageID,
+			"conversationId": m.ConversationID,
+		})
+		eventID := uuid.New().String()
+		_, err = tx.Exec(ctx, `
+			INSERT INTO "DomainEvent" ("id","type","aggregateType","aggregateId","actorId","payload","status","attempts","availableAt","createdAt","updatedAt","processedAt")
+			VALUES ($1, 'message.deleted', 'Message', $2, $3, $4::jsonb, 'PENDING', 0, $5, $5, $5, NULL)`,
+			eventID, messageID, viewerID, string(payload), now,
+		)
+		if err != nil {
+			return fmt.Errorf("insert domain event: %w", err)
+		}
+
+		// Keep the recipient counter exact: only decrement when they had not
+		// read this message yet.
+		var peerID string
+		err = tx.QueryRow(ctx, `
+			SELECT "userId" FROM "ConversationMember"
+			WHERE "conversationId" = $1 AND "userId" != $2
+			LIMIT 1`, m.ConversationID, viewerID,
+		).Scan(&peerID)
+		if err != nil {
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("find peer: %w", err)
+			}
+			// No peer found, nothing to decrement
+			return nil
+		}
+
+		var lastReadAt *time.Time
+		var unreadCount int
+		err = tx.QueryRow(ctx, `
+			SELECT "lastReadAt", "unreadCount"
+			FROM "ConversationMember"
+			WHERE "conversationId" = $1 AND "userId" = $2`,
+			m.ConversationID, peerID,
+		).Scan(&lastReadAt, &unreadCount)
+		if err != nil {
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("get peer member: %w", err)
+			}
+			return nil
+		}
+
+		if peerID != "" && (lastReadAt == nil || lastReadAt.Before(m.CreatedAt)) {
+			_, err = tx.Exec(ctx, `
+				UPDATE "ConversationMember"
+				SET "unreadCount" = "unreadCount" - 1
+				WHERE "conversationId" = $1 AND "userId" = $2
+				  AND "unreadCount" > 0`,
+				m.ConversationID, peerID,
+			)
+			if err != nil {
+				return fmt.Errorf("decrement unread: %w", err)
+			}
+		}
+
+		return nil
+	})
+	if txErr != nil {
+		return false, txErr
+	}
+
+	return true, nil
 }

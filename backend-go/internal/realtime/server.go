@@ -137,6 +137,46 @@ func (s *Server) EmitToUser(userID string, payload any) {
 	s.sio.ToRoom(DefaultNamespace, room, NotificationCreatedEvent, nil, payload)
 }
 
+// EmitMessageCreated emits a message.created event to the specified user IDs.
+// Best-effort delivery: logs warning on failure, doesn't fail the caller.
+func (s *Server) EmitMessageCreated(userIDs []string, payload any) {
+	for _, userID := range userIDs {
+		s.emitToUserRoom(userID, MessageCreatedEvent, payload)
+	}
+}
+
+// EmitMessageUpdated emits a message.updated event to the specified user IDs.
+// Best-effort delivery: logs warning on failure, doesn't fail the caller.
+func (s *Server) EmitMessageUpdated(userIDs []string, payload any) {
+	for _, userID := range userIDs {
+		s.emitToUserRoom(userID, MessageUpdatedEvent, payload)
+	}
+}
+
+// EmitMessageDeleted emits a message.deleted event to the specified user IDs.
+// Best-effort delivery: logs warning on failure, doesn't fail the caller.
+func (s *Server) EmitMessageDeleted(userIDs []string, payload any) {
+	for _, userID := range userIDs {
+		s.emitToUserRoom(userID, MessageDeletedEvent, payload)
+	}
+}
+
+func (s *Server) emitToUserRoom(userID, event string, payload any) {
+	if s.emitFunc != nil {
+		s.emitFunc(userID, payload)
+		return
+	}
+
+	room := UserRoom(userID)
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Warn("realtime emit failed (panic)", "userId", userID, "event", event, "error", r)
+		}
+	}()
+
+	s.sio.ToRoom(DefaultNamespace, room, event, nil, payload)
+}
+
 // Start starts the gsocketio server background goroutine.
 func (s *Server) Start(ctx context.Context) {
 	go s.sio.Serve()

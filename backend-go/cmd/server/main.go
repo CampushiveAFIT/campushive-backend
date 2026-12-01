@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"campus-hive/backend-go/internal/auth"
 	"campus-hive/backend-go/internal/config"
@@ -13,6 +14,7 @@ import (
 	"campus-hive/backend-go/internal/httpserver"
 	"campus-hive/backend-go/internal/logging"
 	"campus-hive/backend-go/internal/migrations"
+	"campus-hive/backend-go/internal/outbox"
 	"campus-hive/backend-go/internal/ratelimit"
 	"campus-hive/backend-go/internal/redisx"
 	"campus-hive/backend-go/internal/realtime"
@@ -70,6 +72,9 @@ func run() error {
 	// Create realtime (Socket.IO) server
 	realtimeServer := realtime.NewServer(cfg, tokenService, logger)
 
+	// Create outbox processor
+	outboxProcessor := outbox.NewProcessor(db, realtimeServer, logger)
+
 	server := httpserver.New(httpserver.Options{
 		Config:         cfg,
 		Logger:         logger,
@@ -82,6 +87,13 @@ func run() error {
 
 	// Start realtime server background goroutine
 	go realtimeServer.Start(rootCtx)
+
+	// Start outbox processor background goroutine
+	pollInterval := time.Duration(cfg.OutboxPollInterval) * time.Millisecond
+	if pollInterval <= 0 {
+		pollInterval = 2 * time.Second
+	}
+	go outboxProcessor.Run(rootCtx, pollInterval, 100)
 
 	return server.Run(rootCtx)
 }

@@ -32,13 +32,13 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	graphHandler := graph.NewHandler(deps.DB)
 	postsHandler := posts.NewHandler(deps.DB)
 	notifHandler := notifications.NewHandler(deps.DB, deps.Realtime)
-	msgHandler := messaging.NewHandler(deps.DB)
+	msgHandler := messaging.NewHandler(deps.DB, deps.Limiter)
 	eventsHandler := events.NewHandler(deps.DB)
 	feedHandler := feed.NewHandler(deps.DB)
 	searchHandler := search.NewHandler(deps.DB)
 
-	// Every controller below is guarded by JwtAccessGuard in the legacy
-	// reference, so each shared prefix is mounted once with its guard.
+// Every controller below is guarded by JwtAccessGuard in the legacy
+// reference, so each shared prefix is mounted once with its guard.
 	guard := identity.Authenticate(tokens)
 	usersAPI := routex.Authed(api, "/users", guard)
 	universitiesAPI := routex.Authed(api, "/universities", guard)
@@ -49,6 +49,7 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	ticketsAPI := routex.Authed(api, "/tickets", guard)
 	notificationsAPI := routex.Authed(api, "/notifications", guard)
 	conversationsAPI := routex.Authed(api, "/conversations", guard)
+	messagesAPI := routex.Authed(api, "/messages", guard)
 	feedAPI := routex.Authed(api, "/feed", guard)
 	searchAPI := routex.Authed(api, "/search", guard)
 
@@ -59,7 +60,7 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	graphHandler.Register(usersAPI)
 	postsHandler.Register(postsAPI, commentsAPI, usersAPI, universitiesAPI, communitiesAPI)
 	notifHandler.Register(notificationsAPI, usersAPI)
-	msgHandler.Register(conversationsAPI)
+	msgHandler.Register(conversationsAPI, messagesAPI)
 	eventsHandler.Register(eventsAPI, ticketsAPI, usersAPI, universitiesAPI, communitiesAPI)
 	feedHandler.Register(feedAPI)
 	searchHandler.Register(searchAPI)
