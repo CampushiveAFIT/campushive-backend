@@ -16,6 +16,7 @@ const (
 	DefaultRefreshTTLDay = 30
 	DefaultEmailPort     = 587
 	DefaultEmailFrom     = "noreply@campushive.com"
+	DefaultVAPIDSubject  = "mailto:noreply@campushive.com"
 	DefaultCORSOrigin    = "http://localhost:5173"
 	DefaultTrustProxy    = "loopback"
 )
@@ -35,6 +36,16 @@ type EmailCfg struct {
 	Password string
 }
 
+type WebPushCfg struct {
+	PublicKey  string
+	PrivateKey string
+	Subject    string
+}
+
+func (w WebPushCfg) Enabled() bool {
+	return w.PublicKey != "" && w.PrivateKey != ""
+}
+
 type Config struct {
 	NodeEnv            string
 	Port               int
@@ -45,6 +56,7 @@ type Config struct {
 	RedisServerBinary  string
 	TrustProxy         TrustProxy
 	Email              EmailCfg
+	WebPush            WebPushCfg
 	AutoMigrate        bool
 	LogLevel           string
 	MaxBodyBytes       int64
@@ -160,6 +172,11 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 			Port:     parseIntDefault(getenv("EMAIL_PORT"), DefaultEmailPort),
 			User:     strings.TrimSpace(getenv("EMAIL_USER")),
 			Password: getenv("EMAIL_PASSWORD"),
+		},
+		WebPush: WebPushCfg{
+			PublicKey:  strings.TrimSpace(getenv("VAPID_PUBLIC_KEY")),
+			PrivateKey: strings.TrimSpace(getenv("VAPID_PRIVATE_KEY")),
+			Subject:    envOr(getenv, "VAPID_SUBJECT", DefaultVAPIDSubject),
 		},
 		AutoMigrate:        parseBoolDefault(getenv("AUTO_MIGRATE"), false),
 		LogLevel:           envOr(getenv, "LOG_LEVEL", "info"),

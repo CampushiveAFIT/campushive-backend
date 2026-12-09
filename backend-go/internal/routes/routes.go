@@ -13,6 +13,7 @@ import (
 	"campus-hive/backend-go/internal/notifications"
 	"campus-hive/backend-go/internal/openapi"
 	"campus-hive/backend-go/internal/posts"
+	"campus-hive/backend-go/internal/push"
 	"campus-hive/backend-go/internal/routex"
 	"campus-hive/backend-go/internal/search"
 	"campus-hive/backend-go/internal/universities"
@@ -31,7 +32,9 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	commHandler := communities.NewHandler(deps.DB)
 	graphHandler := graph.NewHandler(deps.DB)
 	postsHandler := posts.NewHandler(deps.DB)
-	notifHandler := notifications.NewHandler(deps.DB, deps.Realtime)
+	pushService := push.NewService(deps.DB, deps.Config.WebPush, deps.Logger)
+	pushHandler := push.NewHandler(pushService)
+	notifHandler := notifications.NewHandler(deps.DB, deps.Realtime, pushService)
 	msgHandler := messaging.NewHandler(deps.DB, deps.Limiter)
 	eventsHandler := events.NewHandler(deps.DB)
 	feedHandler := feed.NewHandler(deps.DB)
@@ -48,6 +51,7 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	eventsAPI := routex.Authed(api, "/events", guard)
 	ticketsAPI := routex.Authed(api, "/tickets", guard)
 	notificationsAPI := routex.Authed(api, "/notifications", guard)
+	pushAPI := routex.Authed(api, "/push", guard)
 	conversationsAPI := routex.Authed(api, "/conversations", guard)
 	messagesAPI := routex.Authed(api, "/messages", guard)
 	feedAPI := routex.Authed(api, "/feed", guard)
@@ -60,6 +64,7 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	graphHandler.Register(usersAPI)
 	postsHandler.Register(postsAPI, commentsAPI, usersAPI, universitiesAPI, communitiesAPI)
 	notifHandler.Register(notificationsAPI, usersAPI)
+	pushHandler.Register(pushAPI)
 	msgHandler.Register(conversationsAPI, messagesAPI)
 	eventsHandler.Register(eventsAPI, ticketsAPI, usersAPI, universitiesAPI, communitiesAPI)
 	feedHandler.Register(feedAPI)

@@ -18,8 +18,12 @@ type Handler struct {
 }
 
 // NewHandler constructs a Handler.
-func NewHandler(db *database.DB, rt Emitter) *Handler {
-	return &Handler{service: NewService(db).WithRealtime(rt)}
+func NewHandler(db *database.DB, rt Emitter, p ...Pusher) *Handler {
+	svc := NewService(db).WithRealtime(rt)
+	if len(p) > 0 && p[0] != nil {
+		svc = svc.WithPush(p[0])
+	}
+	return &Handler{service: svc}
 }
 
 // Register wires the notification routes onto router.
