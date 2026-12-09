@@ -10,6 +10,7 @@ import (
 
 	"campus-hive/backend-go/internal/database"
 	"campus-hive/backend-go/internal/httpx"
+	"campus-hive/backend-go/internal/push"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -20,11 +21,17 @@ type Service struct {
 	db       *database.DB
 	now      func() time.Time
 	realtime Emitter
+	pusher   Pusher
 }
 
 // Emitter is the interface for emitting realtime events.
 type Emitter interface {
 	EmitToUser(userID string, payload any)
+}
+
+// Pusher is the interface for delivering Web Push notifications.
+type Pusher interface {
+	SendToUser(ctx context.Context, userID string, payload push.Payload)
 }
 
 // NewService constructs a Service.
@@ -36,6 +43,12 @@ func NewService(db *database.DB) *Service {
 // Returns the service for chaining.
 func (s *Service) WithRealtime(rt Emitter) *Service {
 	s.realtime = rt
+	return s
+}
+
+// WithPush sets the Web Push sender for background PWA notifications.
+func (s *Service) WithPush(p Pusher) *Service {
+	s.pusher = p
 	return s
 }
 
@@ -122,6 +135,32 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (NotificationVi
 	// Emit realtime notification (best-effort)
 	if s.realtime != nil {
 		s.realtime.EmitToUser(input.RecipientID, view)
+	}
+
+	// Deliver Web Push notification to subscribed devices (best-effort, async)
+	if s.pusher != nil {
+		body := ""
+		if input.Body != nil {
+			body = *input.Body
+		}
+		targetURL := "/notifications"
+		var dataMap map[string]any
+		if len(input.Data) > 0 && json.Unmarshal(input.Data, &dataMap) == nil {
+			if postID, ok := dataMap["postId"].(string); ok && postID != "" {
+				targetURL = "/posts/" + postID
+			} else if eventID, ok := dataMap["eventId"].(string); ok && eventID != "" {
+				targetURL = "/events/" + eventID
+			}
+		}
+		go func(recipientID string, payload push.Payload) {
+			pushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			s.pusher.SendToUser(pushCtx, recipientID, payload)
+		}(input.RecipientID, push.Payload{
+			Title: input.Title,
+			Body:  body,
+			URL:   targetURL,
+		})
 	}
 
 	return view, nil
