@@ -1,0 +1,227 @@
+@import "tailwindcss";
+
+@theme {
+  /* Campus Hive Core Brand Palette */
+  --color-brand-deep: #0BA365;
+  --color-brand-vibrant: #5FC935;
+  --color-brand-lime: #B6EA36;
+  --color-brand-black: #000000;
+  --color-brand-white: #FFFFFF;
+
+  /* Semantic Surface & Ink Tokens */
+  --color-primary: #0BA365;
+  --color-accent: #5FC935;
+  --color-highlight: #B6EA36;
+  --color-surface: #FFFFFF;
+  --color-surface-tint: #F5FBE8;
+  --color-surface-subtle: #F4F7F3;
+  --color-ink: #000000;
+  --color-ink-muted: #2B332C;
+  --color-border: #000000;
+  --color-danger: #D92D20;
+  --color-danger-bg: #FEF3F2;
+
+  /* Typography Voices */
+  --font-display: "Archivo Black", "Arial Black", sans-serif;
+  --font-sans: "Allo", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Hard Offset Shadows (Retro Incursion System) */
+  --shadow-retro-sm: 3px 3px 0px #000000;
+  --shadow-retro: 5px 5px 0px #000000;
+  --shadow-retro-lg: 8px 8px 0px #000000;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--color-surface);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    caret-color: var(--color-brand-deep);
+    -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+    overscroll-behavior: none;
+  }
+
+  button,
+  a,
+  [role="button"] {
+    touch-action: manipulation;
+  }
+
+  button,
+  [role="button"] {
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  @media (pointer: coarse) {
+    input,
+    textarea,
+    select {
+      font-size: 16px;
+    }
+  }
+
+  ::selection {
+    background-color: var(--color-brand-lime);
+    color: var(--color-brand-black);
+  }
+
+  :focus-visible {
+    outline: 2px solid #000000;
+    outline-offset: 2px;
+  }
+
+  /* Custom Retro Scrollbar */
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #FFFFFF;
+    border-left: 2px solid #000000;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #0BA365;
+    border: 2px solid #000000;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #5FC935;
+  }
+}
+
+/* Seamless Honeycomb Lattice Grounds (Campus Hive Signature) */
+.retro-grid-lime {
+  background-color: #B6EA36;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='56' height='97' viewBox='0 0 56 97'%3E%3Cpath d='M0 16.17 L28 0 L56 16.17 M0 16.17 L0 48.5 L28 64.67 L56 48.5 M28 64.67 L28 97' fill='none' stroke='%23000000' stroke-opacity='0.16' stroke-width='1.25'/%3E%3C/svg%3E");
+  background-size: 56px 97px;
+}
+
+.retro-grid-white {
+  background-color: #FFFFFF;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='56' height='97' viewBox='0 0 56 97'%3E%3Cpath d='M0 16.17 L28 0 L56 16.17 M0 16.17 L0 48.5 L28 64.67 L56 48.5 M28 64.67 L28 97' fill='none' stroke='%23000000' stroke-opacity='0.065' stroke-width='1.15'/%3E%3C/svg%3E");
+  background-size: 56px 97px;
+}
+
+.retro-grid-deep {
+  background-color: #0BA365;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='56' height='97' viewBox='0 0 56 97'%3E%3Cpath d='M0 16.17 L28 0 L56 16.17 M0 16.17 L0 48.5 L28 64.67 L56 48.5 M28 64.67 L28 97' fill='none' stroke='%23000000' stroke-opacity='0.2' stroke-width='1.25'/%3E%3C/svg%3E");
+  background-size: 56px 97px;
+}
+
+/* Tactile Press Physics */
+.retro-press {
+  transition: transform 140ms cubic-bezier(0.23, 1, 0.32, 1),
+    box-shadow 140ms cubic-bezier(0.23, 1, 0.32, 1),
+    background-color 140ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .retro-press:hover:not(:disabled) {
+    transform: translate(-1px, -1px);
+    box-shadow: 5px 5px 0px #000000;
+  }
+}
+
+.retro-press:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: 1px 1px 0px #000000;
+}
+
+/* Tactile Card Press (Zine PostCard) */
+.retro-card-interactive {
+  transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1),
+    box-shadow 160ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .retro-card-interactive:hover {
+    transform: translate(-2px, -2px);
+    box-shadow: 7px 7px 0px #000000;
+  }
+}
+
+.retro-card-interactive:active {
+  transform: translate(2px, 2px);
+  box-shadow: 2px 2px 0px #000000;
+}
+
+/* Scroll Reveal (Compositor-only transform + opacity) */
+.scroll-reveal {
+  opacity: 0;
+  transform: translateY(14px) scale(0.985);
+  transition: opacity 260ms cubic-bezier(0.23, 1, 0.32, 1),
+    transform 260ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.scroll-reveal[data-visible="true"] {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+/* Tactile Like Heart Pop */
+@keyframes heartPop {
+  0% {
+    transform: scale(1);
+  }
+  45% {
+    transform: scale(1.32);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.animate-heart-pop {
+  animation: heartPop 220ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+/* Header Hive Logo Catch Pulse */
+@keyframes hiveCatch {
+  0% {
+    transform: scale(1) rotate(0deg);
+  }
+  45% {
+    transform: scale(1.26) rotate(18deg);
+  }
+  100% {
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+.animate-hive-catch {
+  animation: hiveCatch 300ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+/* Entrance Motion */
+@keyframes windowDropIn {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-window-in {
+  animation: windowDropIn 260ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-window-in,
+  .animate-heart-pop {
+    animation: none;
+  }
+  .retro-press,
+  .retro-card-interactive,
+  .scroll-reveal {
+    transition: opacity 150ms ease;
+    transform: none;
+    opacity: 1;
+  }
+}
