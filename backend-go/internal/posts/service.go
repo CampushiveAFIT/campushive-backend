@@ -109,11 +109,13 @@ type CreatePostRequest struct {
 	Visibility  string
 	CommunityID *string
 	EventID     *string
+	Media       []MediaInput
 }
 
 type UpdatePostRequest struct {
 	Content    *string
 	Visibility *string
+	Media      *[]MediaInput // nil = leave unchanged; non-nil replaces (may be empty)
 }
 
 // loadPostRow re-reads a post with its author and gated event summary.
@@ -198,7 +200,10 @@ func (s *Service) Create(ctx context.Context, authorID string, req CreatePostReq
 		).Scan(&postID); err != nil {
 			return fmt.Errorf("insert post: %w", err)
 		}
-		return s.syncPostTags(ctx, tx, postID, membership.UniversityID, req.Content)
+		if err := s.syncPostTags(ctx, tx, postID, membership.UniversityID, req.Content); err != nil {
+			return err
+		}
+		return s.syncPostMedia(ctx, tx, postID, req.Media)
 	}); err != nil {
 		return PostView{}, err
 	}
@@ -212,7 +217,7 @@ func (s *Service) Create(ctx context.Context, authorID string, req CreatePostReq
 		return PostView{}, err
 	}
 	views := []PostView{toPostView(created, false, false, vctx)}
-	if err := DecorateTags(ctx, s.db, views); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, s.db, views); err != nil {
 		return PostView{}, err
 	}
 	return views[0], nil
@@ -290,7 +295,7 @@ func (s *Service) Detail(ctx context.Context, viewerID, postID string) (PostView
 		return PostView{}, err
 	}
 	views := []PostView{toPostView(p, liked, bookmarked, vctx)}
-	if err := DecorateTags(ctx, s.db, views); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, s.db, views); err != nil {
 		return PostView{}, err
 	}
 	return views[0], nil
@@ -320,7 +325,8 @@ func (s *Service) Update(ctx context.Context, viewerID, postID string, req Updat
 		args = append(args, *req.Visibility)
 		sets = append(sets, fmt.Sprintf(`"visibility" = $%d`, len(args)))
 	}
-	if len(sets) == 0 {
+	// Media-only updates still need the write path (no Post column changes).
+	if len(sets) == 0 && req.Media == nil {
 		liked, err := s.likedBy(ctx, viewerID, postID)
 		if err != nil {
 			return PostView{}, err
@@ -330,7 +336,7 @@ func (s *Service) Update(ctx context.Context, viewerID, postID string, req Updat
 			return PostView{}, err
 		}
 		views := []PostView{toPostView(p, liked, bookmarked, vctx)}
-		if err := DecorateTags(ctx, s.db, views); err != nil {
+		if err := decorateWithTagsAndMedia(ctx, s.db, views); err != nil {
 			return PostView{}, err
 		}
 		return views[0], nil
@@ -343,7 +349,12 @@ func (s *Service) Update(ctx context.Context, viewerID, postID string, req Updat
 			return fmt.Errorf("update post: %w", err)
 		}
 		if req.Content != nil {
-			return s.syncPostTags(ctx, tx, postID, p.UniversityID, *req.Content)
+			if err := s.syncPostTags(ctx, tx, postID, p.UniversityID, *req.Content); err != nil {
+				return err
+			}
+		}
+		if req.Media != nil {
+			return s.syncPostMedia(ctx, tx, postID, *req.Media)
 		}
 		return nil
 	}); err != nil {
@@ -362,7 +373,7 @@ func (s *Service) Update(ctx context.Context, viewerID, postID string, req Updat
 		return PostView{}, err
 	}
 	views := []PostView{toPostView(updated, liked, bookmarked, vctx)}
-	if err := DecorateTags(ctx, s.db, views); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, s.db, views); err != nil {
 		return PostView{}, err
 	}
 	return views[0], nil
@@ -518,7 +529,7 @@ func (s *Service) pagedPosts(ctx context.Context, viewerID string, vctx ViewerCo
 	for _, p := range paged.Items {
 		items = append(items, toPostView(p, liked[p.ID], bookmarked[p.ID], vctx))
 	}
-	if err := DecorateTags(ctx, s.db, items); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, s.db, items); err != nil {
 		return httpx.PageResult[PostView]{}, err
 	}
 	return httpx.PageResult[PostView]{Items: items, NextCursor: paged.NextCursor}, nil
@@ -573,7 +584,7 @@ func (s *Service) pagedPostsOwn(ctx context.Context, authorID string, vctx Viewe
 	for _, p := range paged.Items {
 		items = append(items, toPostView(p, liked[p.ID], bookmarked[p.ID], vctx))
 	}
-	if err := DecorateTags(ctx, s.db, items); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, s.db, items); err != nil {
 		return httpx.PageResult[PostView]{}, err
 	}
 	return httpx.PageResult[PostView]{Items: items, NextCursor: paged.NextCursor}, nil
@@ -1014,7 +1025,7 @@ func SearchVisiblePosts(ctx context.Context, db *database.DB, vctx ViewerContext
 	for _, p := range matched {
 		out = append(out, toPostView(p, liked[p.ID], bookmarked[p.ID], vctx))
 	}
-	if err := DecorateTags(ctx, db, out); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, db, out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -1187,7 +1198,7 @@ func (s *Service) ListBookmarks(ctx context.Context, viewerID string, page httpx
 		// Every item in this list is a bookmark of the viewer.
 		items = append(items, toPostView(p, liked[p.ID], true, vctx))
 	}
-	if err := DecorateTags(ctx, s.db, items); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, s.db, items); err != nil {
 		return httpx.PageResult[PostView]{}, err
 	}
 

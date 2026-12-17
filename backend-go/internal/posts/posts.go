@@ -25,24 +25,25 @@ type EventSummaryView struct {
 // authorId/eventId/deletedAt are additive flat fields for clients that do not
 // nest author/event objects; they stay consistent with the nested shapes.
 type PostView struct {
-	ID             string            `json:"id"`
-	AuthorID       string            `json:"authorId"`
-	Author         PostAuthor        `json:"author"`
-	UniversityID   string            `json:"universityId"`
-	CommunityID    *string           `json:"communityId"`
-	EventID        *string           `json:"eventId"`
-	Content        string            `json:"content"`
-	Visibility     string            `json:"visibility"`
-	LikeCount      int               `json:"likeCount"`
-	CommentCount   int               `json:"commentCount"`
-	LikedByMe      bool              `json:"likedByMe"`
-	BookmarkedByMe bool              `json:"bookmarkedByMe"`
-	Hashtags       []string          `json:"hashtags"`
-	Mentions       []MentionView     `json:"mentions"`
-	Event          *EventSummaryView `json:"event"`
-	DeletedAt      *time.Time        `json:"deletedAt"`
-	CreatedAt      time.Time         `json:"createdAt"`
-	UpdatedAt      time.Time         `json:"updatedAt"`
+	ID             string                `json:"id"`
+	AuthorID       string                `json:"authorId"`
+	Author         PostAuthor            `json:"author"`
+	UniversityID   string                `json:"universityId"`
+	CommunityID    *string               `json:"communityId"`
+	EventID        *string               `json:"eventId"`
+	Content        string                `json:"content"`
+	Visibility     string                `json:"visibility"`
+	LikeCount      int                   `json:"likeCount"`
+	CommentCount   int                   `json:"commentCount"`
+	LikedByMe      bool                  `json:"likedByMe"`
+	BookmarkedByMe bool                  `json:"bookmarkedByMe"`
+	Hashtags       []string              `json:"hashtags"`
+	Mentions       []MentionView         `json:"mentions"`
+	Media          []MediaAttachmentView `json:"media"`
+	Event          *EventSummaryView     `json:"event"`
+	DeletedAt      *time.Time            `json:"deletedAt"`
+	CreatedAt      time.Time             `json:"createdAt"`
+	UpdatedAt      time.Time             `json:"updatedAt"`
 }
 
 // CommentView is the public projection of a Comment row. It mirrors the
@@ -131,6 +132,7 @@ func toPostView(p postRow, likedByMe, bookmarkedByMe bool, vctx ViewerContext) P
 		BookmarkedByMe: bookmarkedByMe,
 		Hashtags:       []string{},
 		Mentions:       []MentionView{},
+		Media:          []MediaAttachmentView{},
 		Event:          eventSummaryOf(p, vctx),
 		DeletedAt:      p.DeletedAt,
 		CreatedAt:      p.CreatedAt,

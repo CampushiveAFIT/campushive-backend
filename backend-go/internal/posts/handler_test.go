@@ -988,6 +988,158 @@ func TestMentions_ExactDisplayNameMatch(t *testing.T) {
 	}
 }
 
+// ─── Media attachments ───────────────────────────────────────────────────────
+
+func TestMedia_CreateWithHttpsAttachments(t *testing.T) {
+	h, token, _ := setupMember(t, "mediaok")
+	body := `{"content":"pics","visibility":"PUBLIC","media":[
+		{"url":"https://cdn.example.com/a.png","type":"IMAGE"},
+		{"url":"https://cdn.example.com/b.mp4","type":"VIDEO","width":1280,"height":720}
+	]}`
+	status, resp := h.createPost(token, body)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	data := h.postData(t, resp)
+	media, ok := data["media"].([]any)
+	if !ok {
+		t.Fatalf("media missing: %v", data["media"])
+	}
+	if len(media) != 2 {
+		t.Fatalf("media len = %d, want 2", len(media))
+	}
+	m0 := media[0].(map[string]any)
+	if m0["url"] != "https://cdn.example.com/a.png" || m0["type"] != "IMAGE" {
+		t.Errorf("m0 = %v", m0)
+	}
+	if m0["sortOrder"] != float64(0) {
+		t.Errorf("m0 sortOrder = %v", m0["sortOrder"])
+	}
+	m1 := media[1].(map[string]any)
+	if m1["type"] != "VIDEO" || m1["sortOrder"] != float64(1) {
+		t.Errorf("m1 = %v", m1)
+	}
+	if m1["width"] != float64(1280) || m1["height"] != float64(720) {
+		t.Errorf("m1 dimensions = %v x %v", m1["width"], m1["height"])
+	}
+	if m1["id"] == nil || m1["id"] == "" {
+		t.Error("m1 missing id")
+	}
+}
+
+func TestMedia_RejectsNonHttpsAndBadShapes(t *testing.T) {
+	h, token, _ := setupMember(t, "mediabad")
+
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"http scheme", `{"content":"x","media":[{"url":"http://cdn.example.com/a.png"}]}`, "https"},
+		{"missing url", `{"content":"x","media":[{"type":"IMAGE"}]}`, "url must not be empty"},
+		{"bad type", `{"content":"x","media":[{"url":"https://cdn.example.com/a.png","type":"PDF"}]}`, "IMAGE or VIDEO"},
+		{"not array", `{"content":"x","media":"https://cdn.example.com/a.png"}`, "media must be an array"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, resp := h.createPost(token, tc.body)
+			if status != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", status, resp)
+			}
+			if !strings.Contains(resp, tc.want) {
+				t.Errorf("body = %s, want substring %q", resp, tc.want)
+			}
+		})
+	}
+}
+
+func TestMedia_TooManyAttachments(t *testing.T) {
+	h, token, _ := setupMember(t, "medialimit")
+	items := make([]string, 10)
+	for i := range items {
+		items[i] = fmt.Sprintf(`{"url":"https://cdn.example.com/%d.png"}`, i)
+	}
+	body := fmt.Sprintf(`{"content":"many","media":[%s]}`, strings.Join(items, ","))
+	status, resp := h.createPost(token, body)
+	if status != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", status, resp)
+	}
+	if !strings.Contains(resp, "at most 9") {
+		t.Errorf("body = %s", resp)
+	}
+}
+
+func TestMedia_UpdateReplacesAndClears(t *testing.T) {
+	h, token, _ := setupMember(t, "mediaupd")
+	status, resp := h.createPost(token,
+		`{"content":"one","visibility":"PUBLIC","media":[{"url":"https://cdn.example.com/1.png"}]}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	postID := h.postData(t, resp)["id"].(string)
+
+	// Replace with a new attachment.
+	status, resp = h.request(http.MethodPatch, "/posts/"+postID,
+		`{"media":[{"url":"https://cdn.example.com/2.png","type":"IMAGE"}]}`, token)
+	if status != http.StatusOK {
+		t.Fatalf("patch = %d: %s", status, resp)
+	}
+	media := h.postData(t, resp)["media"].([]any)
+	if len(media) != 1 || media[0].(map[string]any)["url"] != "https://cdn.example.com/2.png" {
+		t.Fatalf("media after replace = %v", media)
+	}
+
+	// Clear media with empty array.
+	status, resp = h.request(http.MethodPatch, "/posts/"+postID, `{"media":[]}`, token)
+	if status != http.StatusOK {
+		t.Fatalf("clear = %d: %s", status, resp)
+	}
+	if ms := h.postData(t, resp)["media"].([]any); len(ms) != 0 {
+		t.Errorf("media after clear = %v, want 0", ms)
+	}
+
+	// Omit media → unchanged (still empty).
+	status, resp = h.request(http.MethodPatch, "/posts/"+postID, `{"content":"still here"}`, token)
+	if status != http.StatusOK {
+		t.Fatalf("content patch = %d: %s", status, resp)
+	}
+	if ms := h.postData(t, resp)["media"].([]any); len(ms) != 0 {
+		t.Errorf("media after content-only patch = %v, want 0", ms)
+	}
+}
+
+func TestMedia_DefaultsToEmptyArrayOnDetailAndList(t *testing.T) {
+	h, token, _ := setupMember(t, "mediaempty")
+	status, resp := h.createPost(token, `{"content":"no media","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	postID := h.postData(t, resp)["id"].(string)
+	if ms := h.postData(t, resp)["media"].([]any); ms == nil || len(ms) != 0 {
+		t.Errorf("create media = %v, want []", ms)
+	}
+
+	status, resp = h.request(http.MethodGet, "/posts/"+postID, "", token)
+	if status != http.StatusOK {
+		t.Fatalf("detail = %d: %s", status, resp)
+	}
+	if ms := h.postData(t, resp)["media"].([]any); ms == nil || len(ms) != 0 {
+		t.Errorf("detail media = %v, want []", ms)
+	}
+
+	status, resp = h.request(http.MethodGet, "/users/"+h.getUserID(getEmailFromToken(t, h, token))+"/posts", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("list = %d: %s", status, resp)
+	}
+	items := h.postListItems(t, resp)
+	if len(items) != 1 {
+		t.Fatalf("items = %d", len(items))
+	}
+	if _, ok := items[0]["media"]; !ok {
+		t.Error("list item missing media key")
+	}
+}
+
 // ─── Author lists ────────────────────────────────────────────────────────────
 
 func TestListByAuthor_SelfSeesHiddenPostsAndLikedByMe(t *testing.T) {

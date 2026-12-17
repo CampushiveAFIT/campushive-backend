@@ -249,9 +249,9 @@ func documentUniversityPaths(document *openapi.Document) {
 
 	// Posts
 	document.AddPath("/posts", "post", openapi.Operation{
-		Summary: "Create a post", Tags: []string{"posts"}, Security: bearer,
+		Summary: "Create a post (optional media[] of hosted https URLs)", Tags: []string{"posts"}, Security: bearer,
 		RequestBody: jsonBody("CreatePostRequest"),
-		Responses:   map[string]any{"201": jsonResponse("Post."), "400": jsonResponse("Validation."), "403": jsonResponse("No university membership.")},
+		Responses:   map[string]any{"201": jsonResponse("Post with media[] metadata."), "400": jsonResponse("Validation."), "403": jsonResponse("No university membership.")},
 	})
 	document.AddPath("/posts/{id}", "get", openapi.Operation{
 		Summary: "Post detail (visibility-enforced)", Tags: []string{"posts"}, Security: bearer,

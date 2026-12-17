@@ -379,6 +379,7 @@ func (s *Service) assemble(
 				BookmarkedByMe: bookmarkedSet[p.ID],
 				Hashtags:       []string{},
 				Mentions:       []posts.MentionView{},
+				Media:          []posts.MediaAttachmentView{},
 				Event:          nil,
 				DeletedAt:      p.DeletedAt,
 				CreatedAt:      p.CreatedAt,
@@ -444,6 +445,9 @@ func (s *Service) assemble(
 			views[i] = *p
 		}
 		if err := posts.DecorateTags(ctx, s.db, views); err != nil {
+			return FeedPage{}, err
+		}
+		if err := posts.DecorateMedia(ctx, s.db, views); err != nil {
 			return FeedPage{}, err
 		}
 		for i, p := range postPtrs {
