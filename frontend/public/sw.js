@@ -11,7 +11,7 @@ self.addEventListener('activate', (event) => {
 // Handle future Web Push payloads from backend-go
 self.addEventListener('push', (event) => {
   if (!event.data) return;
-  let payload = { title: 'Campus Hive', body: '', url: '/' };
+  let payload = { title: 'Campus Hive', body: '', url: '/', tag: '' };
   try {
     payload = { ...payload, ...event.data.json() };
   } catch {
@@ -23,6 +23,7 @@ self.addEventListener('push', (event) => {
       icon: '/icon.svg',
       badge: '/icon.svg',
       data: { url: payload.url || '/' },
+      tag: payload.tag || undefined,
     }),
   );
 });

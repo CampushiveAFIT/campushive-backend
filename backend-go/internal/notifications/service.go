@@ -205,7 +205,7 @@ func (s *Service) DeliverPush(ctx context.Context, notificationID, recipientID s
 	}
 	pushCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return s.pusher.SendToUser(pushCtx, recipientID, push.Payload{Title: view.Title, Body: body, URL: targetURL})
+	return s.pusher.SendToUser(pushCtx, recipientID, push.Payload{Title: view.Title, Body: body, URL: targetURL, Tag: view.ID})
 }
 
 // List returns a cursor-paginated list of notifications for viewerID.

@@ -37,18 +37,25 @@ let mockNotifsStore: NotificationItem[] = [
 ];
 
 export const notificationService = {
-  async list(unreadOnly = false): Promise<NotificationItem[]> {
+  async list(unreadOnly = false, cursor?: string | null): Promise<PageResult<NotificationItem>> {
     if (getDataSourceMode() === 'mock') {
       await delay(140);
-      return unreadOnly
+      const filtered = unreadOnly
         ? mockNotifsStore.filter((n) => !n.isRead)
         : [...mockNotifsStore];
+      filtered.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id.localeCompare(a.id));
+      const cursorIndex = cursor ? filtered.findIndex((n) => n.id === cursor) : -1;
+      const start = cursor ? (cursorIndex < 0 ? filtered.length : cursorIndex + 1) : 0;
+      const items = filtered.slice(start, start + 50);
+      return {
+        items,
+        nextCursor: start + items.length < filtered.length ? items.at(-1)?.id ?? null : null,
+      };
     }
 
-    const page = await apiRequest<PageResult<NotificationItem>>('/notifications', {
-      query: { limit: 50, unread: unreadOnly || undefined },
+    return apiRequest<PageResult<NotificationItem>>('/notifications', {
+      query: { limit: 50, unread: unreadOnly || undefined, cursor: cursor || undefined },
     });
-    return page.items;
   },
 
   async markRead(id: string): Promise<void> {

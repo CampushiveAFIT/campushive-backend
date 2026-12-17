@@ -72,7 +72,7 @@ export function App() {
         void queryClient.invalidateQueries({ queryKey: ['unread-counts'] });
         const postId = notif.data?.postId;
         const url = typeof postId === 'string' ? `/posts/${postId}` : '/notifications';
-        void showRealtimeNotification(notif.title, notif.body, url);
+        void showRealtimeNotification(notif.title, notif.body, url, notif.id);
       },
       onMessageCreated: (msg) => {
         void queryClient.invalidateQueries({ queryKey: ['messages', msg.conversationId] });
@@ -82,6 +82,7 @@ export function App() {
           msg.sender?.displayName ?? 'New message',
           msg.body,
           `/messages/${msg.conversationId}`,
+          msg.id,
         );
       },
       onMessageUpdated: (msg) => {

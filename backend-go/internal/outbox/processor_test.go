@@ -263,6 +263,25 @@ func TestCompletedEventCannotBeProcessedAgain(t *testing.T) {
 	}
 }
 
+func TestUnsupportedDomainEventIsRetriedInsteadOfMarkedDone(t *testing.T) {
+	db := openOutboxTestDB(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	id := uuid.NewString()
+	insertTestEvent(t, db, id, now)
+	p := testProcessor(db, &now)
+	if n, err := p.ProcessBatch(context.Background(), 1); err != nil || n != 0 {
+		t.Fatalf("unsupported event ProcessBatch = %d, %v; want 0, nil", n, err)
+	}
+	var status string
+	var attempts int
+	if err := db.Pool.QueryRow(context.Background(), `SELECT "status"::text,"attempts" FROM "DomainEvent" WHERE "id"=$1`, id).Scan(&status, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if status != "PENDING" || attempts != 1 {
+		t.Fatalf("unsupported event status=%s attempts=%d; want PENDING and 1 retry", status, attempts)
+	}
+}
+
 type recordingEmitter struct {
 	mu         sync.Mutex
 	userIDs    []string

@@ -20,6 +20,18 @@ export interface RealtimeListeners {
 class RealtimeManager {
   private socket: Socket | null = null;
   private listeners: RealtimeListeners = {};
+  private readonly seenDeliveryIDs = new Set<string>();
+
+  private isFirstDelivery(kind: string, id: string): boolean {
+    const key = `${kind}:${id}`;
+    if (this.seenDeliveryIDs.has(key)) return false;
+    this.seenDeliveryIDs.add(key);
+    if (this.seenDeliveryIDs.size > 1000) {
+      const oldest = this.seenDeliveryIDs.values().next().value;
+      if (oldest) this.seenDeliveryIDs.delete(oldest);
+    }
+    return true;
+  }
 
   connect(accessToken: string): void {
     this.disconnect();
@@ -34,9 +46,11 @@ class RealtimeManager {
     });
 
     this.socket.on(REALTIME_EVENTS.NOTIFICATION_CREATED, (payload: NotificationItem) => {
+      if (!this.isFirstDelivery('notification', payload.id)) return;
       this.listeners.onNotificationCreated?.(payload);
     });
     this.socket.on(REALTIME_EVENTS.MESSAGE_CREATED, (payload: MessageItem) => {
+      if (!this.isFirstDelivery('message', payload.id)) return;
       this.listeners.onMessageCreated?.(payload);
     });
     this.socket.on(REALTIME_EVENTS.MESSAGE_UPDATED, (payload: MessageItem) => {
