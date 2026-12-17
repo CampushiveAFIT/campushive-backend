@@ -159,20 +159,41 @@ func (s *Server) EmitToUser(userID string, payload any) {
 	if !s.canDeliverToUser(userID) {
 		return
 	}
-	if s.emitFunc != nil {
-		s.emitFunc(userID, payload)
-		return
+	if err := s.emitNotification(userID, payload); err != nil {
+		s.logger.Warn("realtime emit failed", "userId", userID, "error", err)
 	}
+}
 
-	// Default implementation using gsocketio
-	room := UserRoom(userID)
+// EmitNotificationToUser is the checked notification delivery path for
+// durable outbox callers. It preserves the same suspension gate as EmitToUser
+// while returning failures so the caller can retry.
+func (s *Server) EmitNotificationToUser(ctx context.Context, userID string, payload any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if userID == "" {
+		return errors.New("user id is required for notification delivery")
+	}
+	if !s.canDeliverToUser(userID) {
+		return fmt.Errorf("notification delivery denied for inactive or unavailable account")
+	}
+	return s.emitNotification(userID, payload)
+}
+
+func (s *Server) emitNotification(userID string, payload any) (err error) {
 	defer func() {
-		if r := recover(); r != nil {
-			s.logger.Warn("realtime emit failed (panic)", "userId", userID, "error", r)
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("realtime emit panic: %v", recovered)
 		}
 	}()
+	if s.emitFunc != nil {
+		s.emitFunc(userID, payload)
+		return nil
+	}
 
+	room := UserRoom(userID)
 	s.sio.ToRoom(DefaultNamespace, room, NotificationCreatedEvent, nil, payload)
+	return nil
 }
 
 // EmitMessageCreated emits a message.created event to the specified user IDs.

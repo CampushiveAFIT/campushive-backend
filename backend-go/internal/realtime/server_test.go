@@ -2,6 +2,7 @@ package realtime
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -145,12 +146,19 @@ func seedRealtimeUser(t *testing.T, db *database.DB, role string) string {
 }
 
 type memoryDisconnectBus struct {
-	mu          sync.Mutex
-	subscribers []chan string
+	mu           sync.Mutex
+	subscribers  []chan string
+	publishErr   error
+	subscribeErr error
 }
 
 func (b *memoryDisconnectBus) PublishUserDisconnect(ctx context.Context, userID string) error {
 	b.mu.Lock()
+	if b.publishErr != nil {
+		err := b.publishErr
+		b.mu.Unlock()
+		return err
+	}
 	subscribers := append([]chan string(nil), b.subscribers...)
 	b.mu.Unlock()
 	for _, subscriber := range subscribers {
@@ -166,9 +174,55 @@ func (b *memoryDisconnectBus) PublishUserDisconnect(ctx context.Context, userID 
 func (b *memoryDisconnectBus) SubscribeUserDisconnects(ctx context.Context) (<-chan string, error) {
 	channel := make(chan string, 1)
 	b.mu.Lock()
+	if b.subscribeErr != nil {
+		err := b.subscribeErr
+		b.mu.Unlock()
+		return nil, err
+	}
 	b.subscribers = append(b.subscribers, channel)
 	b.mu.Unlock()
 	return channel, nil
+}
+
+func TestRedisDisconnectFailureKeepsSuspensionGateAndLocalDisconnect(t *testing.T) {
+	testutil.SkipIfNoDatabase(t)
+	testutil.ResetDatabase(t)
+	db := testutil.OpenDB(t)
+	defer db.Close()
+
+	userID := seedRealtimeUser(t, db, "STUDENT")
+	moderatorID := seedRealtimeUser(t, db, "MODERATOR")
+	cfg := testutil.TestConfig(t)
+	tokens := auth.NewTokenService(cfg.JWT)
+	bus := &memoryDisconnectBus{publishErr: errors.New("redis unavailable")}
+	server := NewServerWithDisconnectBus(cfg, tokens, testutil.TestLogger(t), db, bus)
+	closed := make(chan struct{})
+	conn := &mockConn{id: "local-socket", ctx: ContextWithUserID(userID), closed: closed}
+	server.registerConnection(userID, conn)
+
+	err := moderation.NewService(db, server).SuspendUser(context.Background(), moderatorID, userID, "test outage")
+	if err == nil {
+		t.Fatal("SuspendUser should report the Redis disconnect publish failure")
+	}
+	awaitClosed(t, closed)
+	var active bool
+	if err := db.Pool.QueryRow(context.Background(), `SELECT "isActive" FROM "User" WHERE "id"=$1`, userID).Scan(&active); err != nil {
+		t.Fatal(err)
+	}
+	if active {
+		t.Fatal("Redis failure must not roll back committed suspension")
+	}
+	if err := server.EmitNotificationToUser(context.Background(), userID, map[string]string{"id": "n1"}); err == nil {
+		t.Fatal("checked realtime delivery should deny suspended account")
+	}
+}
+
+func TestDisconnectSubscriberReportsRedisFailure(t *testing.T) {
+	wantErr := errors.New("redis subscribe unavailable")
+	bus := &memoryDisconnectBus{subscribeErr: wantErr}
+	if _, err := bus.SubscribeUserDisconnects(context.Background()); !errors.Is(err, wantErr) {
+		t.Fatalf("SubscribeUserDisconnects error=%v, want %v", err, wantErr)
+	}
 }
 
 func waitForSubscribers(t *testing.T, bus *memoryDisconnectBus, want int) {
