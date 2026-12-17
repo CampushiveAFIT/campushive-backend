@@ -2,7 +2,6 @@ package realtime
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -119,24 +118,22 @@ func (s *Server) SetEmitFunc(fn func(userID string, payload any)) {
 	s.emitFunc = fn
 }
 
-// EmitToUser emits a notification to a specific user's room. A panic from the
-// underlying Socket.IO transport is returned so the notification outbox retries.
-func (s *Server) EmitToUser(userID string, payload any) (err error) {
+// EmitToUser emits best-effort to a specific user's room. Durable notification
+// delivery uses CheckedNotificationEmitter so failures reach the outbox.
+func (s *Server) EmitToUser(userID string, payload any) {
 	defer func() {
 		if r := recover(); r != nil {
 			s.logger.Warn("realtime emit failed (panic)", "userId", userID, "error", r)
-			err = fmt.Errorf("realtime emit failed: %v", r)
 		}
 	}()
 	if s.emitFunc != nil {
 		s.emitFunc(userID, payload)
-		return nil
+		return
 	}
 
 	// Default implementation using gsocketio
 	room := UserRoom(userID)
 	s.sio.ToRoom(DefaultNamespace, room, NotificationCreatedEvent, nil, payload)
-	return nil
 }
 
 // EmitMessageCreated emits a message.created event to the specified user IDs.

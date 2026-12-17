@@ -37,6 +37,10 @@ func (s *Service) HandleDomainEvent(ctx context.Context, event DomainEvent) erro
 		return fmt.Errorf("decode %s payload: %w", event.Type, err)
 	}
 	switch event.Type {
+	case "post.created":
+		// This event is intentionally not a user notification. Social feed and
+		// discovery consumers own its downstream effects.
+		return nil
 	case "post.liked":
 		return s.onPostLiked(ctx, event, payload)
 	case "post.commented":
@@ -45,9 +49,44 @@ func (s *Service) HandleDomainEvent(ctx context.Context, event DomainEvent) erro
 		return s.onUserFollowed(ctx, event, payload)
 	case "event.cancelled":
 		return s.onEventCancelled(ctx, event, payload)
+	case "user.mentioned":
+		return s.onUserMentioned(ctx, event, payload)
 	default:
 		return fmt.Errorf("unsupported notification event type %q", event.Type)
 	}
+}
+
+func (s *Service) onUserMentioned(ctx context.Context, event DomainEvent, p eventPayload) error {
+	postID, err := p.string("postId")
+	if err != nil {
+		return err
+	}
+	recipient, err := p.string("userId")
+	if err != nil {
+		return err
+	}
+	if event.ActorID != nil && recipient == *event.ActorID {
+		return nil
+	}
+	var exists bool
+	var deletedAt *string
+	err = s.db.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM "PostMention" WHERE "postId"=$1 AND "userId"=$2), "deletedAt"::text FROM "Post" WHERE "id"=$1`, postID, recipient).Scan(&exists, &deletedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("verify post mention: %w", err)
+	}
+	if !exists || deletedAt != nil {
+		return nil
+	}
+	actorID, actorName, err := s.actorName(ctx, event.ActorID)
+	if err != nil {
+		return err
+	}
+	data, _ := json.Marshal(map[string]string{"postId": postID, "userId": recipient})
+	_, err = s.Create(ctx, CreateInput{RecipientID: recipient, ActorID: actorID, Type: "MENTION", Title: actorName + " mentioned you in a post", Data: data, DedupeKey: "mention:" + postID + ":" + recipient})
+	return err
 }
 
 func (s *Service) onPostLiked(ctx context.Context, event DomainEvent, p eventPayload) error {

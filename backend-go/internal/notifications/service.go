@@ -20,13 +20,17 @@ import (
 type Service struct {
 	db       *database.DB
 	now      func() time.Time
-	realtime Emitter
+	realtime any
 	pusher   Pusher
 }
 
 // Emitter is the interface for emitting realtime events.
+type CheckedEmitter interface {
+	EmitNotificationToUser(ctx context.Context, userID string, payload any) error
+}
+
 type Emitter interface {
-	EmitToUser(userID string, payload any) error
+	EmitToUser(userID string, payload any)
 }
 
 // Pusher is the interface for delivering Web Push notifications.
@@ -168,7 +172,11 @@ func (s *Service) DeliverRealtime(ctx context.Context, notificationID, recipient
 		return fmt.Errorf("notification delivery recipient mismatch")
 	}
 	if s.realtime != nil {
-		return s.realtime.EmitToUser(recipientID, view)
+		checked, ok := s.realtime.(CheckedEmitter)
+		if !ok {
+			return errors.New("checked notification emitter is unavailable")
+		}
+		return checked.EmitNotificationToUser(ctx, recipientID, view)
 	}
 	return nil
 }

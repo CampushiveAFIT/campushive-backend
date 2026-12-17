@@ -78,7 +78,7 @@ func (p *Processor) registerDefaultHandlers() {
 	p.handlers["message.created"] = p.handleMessageCreated
 	p.handlers["message.updated"] = p.handleMessageUpdated
 	p.handlers["message.deleted"] = p.handleMessageDeleted
-	for _, eventType := range []string{"post.liked", "post.commented", "user.followed", "event.cancelled"} {
+	for _, eventType := range []string{"post.created", "post.liked", "post.commented", "user.followed", "event.cancelled", "user.mentioned"} {
 		p.handlers[eventType] = func(ctx context.Context, event DomainEventRow) error {
 			return p.notifications.HandleDomainEvent(ctx, notifications.DomainEvent{
 				ID: event.ID, Type: event.Type, ActorID: event.ActorID, Payload: event.Payload,

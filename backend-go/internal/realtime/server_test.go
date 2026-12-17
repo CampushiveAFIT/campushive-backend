@@ -240,13 +240,13 @@ func TestServer_EmitToUser(t *testing.T) {
 	rt.EmitToUser(userID, notification)
 }
 
-func TestServer_EmitToUserReturnsTransportPanic(t *testing.T) {
+func TestServer_EmitToUserLogsTransportPanic(t *testing.T) {
 	cfg := config.Config{JWT: config.JWTCfg{AccessSecret: "test-secret", RefreshSecret: "test-refresh-secret", AccessTTLSec: 900, RefreshTTLDay: 30}}
 	rt := NewServer(cfg, auth.NewTokenService(cfg.JWT), logging.New("debug"))
 	rt.SetEmitFunc(func(string, any) { panic("transport unavailable") })
-	if err := rt.EmitToUser("user-1", map[string]string{"id": "notification-1"}); err == nil {
-		t.Fatal("expected transport panic to be returned for outbox retry")
-	}
+	// Legacy realtime emits remain best effort; durable notifications use the
+	// checked interface implemented by the moderation-aware server.
+	rt.EmitToUser("user-1", map[string]string{"id": "notification-1"})
 }
 
 func TestUserRoom(t *testing.T) {

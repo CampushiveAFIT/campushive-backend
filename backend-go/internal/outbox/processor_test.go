@@ -98,11 +98,12 @@ func openOutboxTestDB(t *testing.T) *database.DB {
 		t.Fatal(err)
 	}
 	for _, statement := range []string{
-		`CREATE TYPE "NotificationType" AS ENUM ('LIKE','COMMENT','FOLLOW','EVENT_CANCELLED')`,
+		`CREATE TYPE "NotificationType" AS ENUM ('LIKE','COMMENT','FOLLOW','EVENT_CANCELLED','MENTION')`,
 		`CREATE TABLE "User" ("id" TEXT PRIMARY KEY,"displayName" TEXT,"email" TEXT,"avatarUrl" TEXT)`,
 		`CREATE TABLE "Notification" ("id" TEXT PRIMARY KEY,"recipientId" TEXT NOT NULL,"actorId" TEXT,"type" "NotificationType" NOT NULL,"title" TEXT NOT NULL,"body" TEXT,"data" JSONB,"isRead" BOOLEAN NOT NULL DEFAULT false,"readAt" TIMESTAMP(3),"createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,"dedupeKey" TEXT UNIQUE)`,
 		`CREATE TABLE "NotificationPreference" ("userId" TEXT PRIMARY KEY,"likesEnabled" BOOLEAN NOT NULL DEFAULT true,"commentsEnabled" BOOLEAN NOT NULL DEFAULT true,"followsEnabled" BOOLEAN NOT NULL DEFAULT true,"eventUpdatesEnabled" BOOLEAN NOT NULL DEFAULT true)`,
 		`CREATE TABLE "Post" ("id" TEXT PRIMARY KEY,"authorId" TEXT NOT NULL,"deletedAt" TIMESTAMP(3))`,
+		`CREATE TABLE "PostMention" ("postId" TEXT NOT NULL,"userId" TEXT NOT NULL,PRIMARY KEY("postId","userId"))`,
 		`CREATE TABLE "Comment" ("id" TEXT PRIMARY KEY,"postId" TEXT NOT NULL,"content" TEXT NOT NULL,"deletedAt" TIMESTAMP(3))`,
 		`CREATE TABLE "Follow" ("id" TEXT PRIMARY KEY,"followerId" TEXT NOT NULL,"followingId" TEXT NOT NULL)`,
 		`CREATE TABLE "Event" ("id" TEXT PRIMARY KEY,"organizerId" TEXT NOT NULL DEFAULT '',"universityId" TEXT NOT NULL DEFAULT '',"communityId" TEXT,"title" TEXT NOT NULL DEFAULT '',"description" TEXT,"type" TEXT NOT NULL DEFAULT '',"location" TEXT,"startsAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,"endsAt" TIMESTAMP(3),"capacity" INTEGER NOT NULL DEFAULT 0,"registeredCount" INTEGER NOT NULL DEFAULT 0,"registrationDeadline" TIMESTAMP(3),"visibility" TEXT NOT NULL DEFAULT 'PUBLIC',"status" TEXT NOT NULL,"createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,"updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
@@ -289,7 +290,8 @@ type recordingEmitter struct {
 	calls      int
 }
 
-func (e *recordingEmitter) EmitToUser(userID string, _ any) error {
+func (e *recordingEmitter) EmitToUser(userID string, _ any) {}
+func (e *recordingEmitter) EmitNotificationToUser(_ context.Context, userID string, _ any) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.calls++
@@ -324,13 +326,14 @@ func (p *recordingPusher) SendToUser(_ context.Context, userID string, _ push.Pa
 func TestNotificationDomainEventsAndPushRecoveryEndToEnd(t *testing.T) {
 	db := openOutboxTestDB(t)
 	now := time.Now().UTC().Truncate(time.Millisecond)
-	for _, row := range []struct{ id, name string }{{"actor", "Amina"}, {"post-owner", "Tunde"}, {"follower-owner", "Zara"}, {"ticket-holder", "Bola"}} {
+	for _, row := range []struct{ id, name string }{{"actor", "Amina"}, {"post-owner", "Tunde"}, {"follower-owner", "Zara"}, {"ticket-holder", "Bola"}, {"mention-user", "Nneka"}} {
 		if _, err := db.Pool.Exec(context.Background(), `INSERT INTO "User" ("id","displayName","email") VALUES ($1,$2,$3)`, row.id, row.name, row.id+"@example.test"); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, seed := range []string{
-		`INSERT INTO "Post" ("id","authorId") VALUES ('post-like','post-owner'),('post-comment','post-owner')`,
+		`INSERT INTO "Post" ("id","authorId") VALUES ('post-like','post-owner'),('post-comment','post-owner'),('post-mention','actor')`,
+		`INSERT INTO "PostMention" ("postId","userId") VALUES ('post-mention','mention-user')`,
 		`INSERT INTO "Comment" ("id","postId","content") VALUES ('comment-1','post-comment','Nice work')`,
 		`INSERT INTO "Follow" ("id","followerId","followingId") VALUES ('follow-1','actor','follower-owner')`,
 		`INSERT INTO "Event" ("id","status") VALUES ('event-1','CANCELLED')`,
@@ -346,6 +349,8 @@ func TestNotificationDomainEventsAndPushRecoveryEndToEnd(t *testing.T) {
 		{"post.commented", `{"postId":"post-comment","commentId":"comment-1"}`},
 		{"user.followed", `{"followerId":"actor","followingId":"follower-owner","followId":"follow-1"}`},
 		{"event.cancelled", `{"eventId":"event-1","title":"Study Night"}`},
+		{"user.mentioned", `{"postId":"post-mention","userId":"mention-user"}`},
+		{"post.created", `{"postId":"post-mention"}`},
 	}
 	for i, event := range events {
 		insertDomainEvent(t, db, fmt.Sprintf("source-%d", i), event.kind, &actorID, event.payload, now)
@@ -354,8 +359,8 @@ func TestNotificationDomainEventsAndPushRecoveryEndToEnd(t *testing.T) {
 	pusher := &recordingPusher{failNext: true}
 	p := NewProcessor(db, realtime, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), pusher)
 	p.SetClock(func() time.Time { return now })
-	if n, err := p.ProcessBatch(context.Background(), 4); err != nil || n != 4 {
-		t.Fatalf("source events ProcessBatch = %d, %v; want 4, nil", n, err)
+	if n, err := p.ProcessBatch(context.Background(), 6); err != nil || n != 6 {
+		t.Fatalf("source events ProcessBatch = %d, %v; want 6, nil", n, err)
 	}
 	var notificationsCount, deliveryCount int
 	if err := db.Pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM "Notification"`).Scan(&notificationsCount); err != nil {
@@ -364,8 +369,8 @@ func TestNotificationDomainEventsAndPushRecoveryEndToEnd(t *testing.T) {
 	if err := db.Pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM "DomainEvent" WHERE "type" LIKE 'notification.%'`).Scan(&deliveryCount); err != nil {
 		t.Fatal(err)
 	}
-	if notificationsCount != 4 || deliveryCount != 8 {
-		t.Fatalf("created notifications=%d delivery events=%d; want 4 and 8", notificationsCount, deliveryCount)
+	if notificationsCount != 5 || deliveryCount != 10 {
+		t.Fatalf("created notifications=%d delivery events=%d; want 5 and 10", notificationsCount, deliveryCount)
 	}
 
 	// Simulate a worker dying after notification commit but before acknowledging
@@ -376,14 +381,17 @@ func TestNotificationDomainEventsAndPushRecoveryEndToEnd(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("replay source handler: %v", err)
 	}
-	if err := db.Pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM "Notification"`).Scan(&notificationsCount); err != nil || notificationsCount != 4 {
-		t.Fatalf("notification count after source replay = %d, err %v; want 4", notificationsCount, err)
+	if err := p.processEvent(context.Background(), DomainEventRow{ID: "source-4", Type: "user.mentioned", ActorID: &actorID, Payload: []byte(`{"postId":"post-mention","userId":"mention-user"}`)}); err != nil {
+		t.Fatalf("replay mention handler: %v", err)
+	}
+	if err := db.Pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM "Notification"`).Scan(&notificationsCount); err != nil || notificationsCount != 5 {
+		t.Fatalf("notification count after source replay = %d, err %v; want 5", notificationsCount, err)
 	}
 
 	// Advance the shared worker/service clock past just-committed delivery rows.
 	now = time.Now().UTC().Add(time.Second)
-	if n, err := p.ProcessBatch(context.Background(), 8); err != nil || n != 6 {
-		t.Fatalf("delivery batch = %d, %v; want 6 successes and two scheduled retries", n, err)
+	if n, err := p.ProcessBatch(context.Background(), 10); err != nil || n != 8 {
+		t.Fatalf("delivery batch = %d, %v; want 8 successes and two scheduled retries", n, err)
 	}
 	var retryAt time.Time
 	if err := db.Pool.QueryRow(context.Background(), `SELECT MAX("availableAt") FROM "DomainEvent" WHERE "type" LIKE 'notification.%' AND "status"='PENDING'`).Scan(&retryAt); err != nil {
@@ -397,11 +405,11 @@ func TestNotificationDomainEventsAndPushRecoveryEndToEnd(t *testing.T) {
 	if err := db.Pool.QueryRow(context.Background(), `SELECT COUNT(*) FILTER (WHERE "status"='FAILED'), COUNT(*) FILTER (WHERE "status"='DONE') FROM "DomainEvent" WHERE "type" LIKE 'notification.%'`).Scan(&failed, &done); err != nil {
 		t.Fatal(err)
 	}
-	if failed != 0 || done != 8 {
-		t.Fatalf("delivery terminal states: FAILED=%d DONE=%d; want 0 and 8", failed, done)
+	if failed != 0 || done != 10 {
+		t.Fatalf("delivery terminal states: FAILED=%d DONE=%d; want 0 and 10", failed, done)
 	}
-	if realtime.calls != 5 || len(realtime.userIDs) != 4 || len(pusher.calls) != 5 {
-		t.Fatalf("realtime attempts=%d successes=%d push attempts=%d; want 5, 4, and 5", realtime.calls, len(realtime.userIDs), len(pusher.calls))
+	if realtime.calls != 6 || len(realtime.userIDs) != 5 || len(pusher.calls) != 6 {
+		t.Fatalf("realtime attempts=%d successes=%d push attempts=%d; want 6, 5, and 6", realtime.calls, len(realtime.userIDs), len(pusher.calls))
 	}
 }
 
