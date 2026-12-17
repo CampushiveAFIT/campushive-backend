@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"campus-hive/backend-go/internal/database"
 	"campus-hive/backend-go/internal/httpx"
@@ -44,6 +45,7 @@ func (h *Handler) Register(posts, comments, users, universities, communities, ha
 	communities.Get("/{id}/posts", h.listByCommunity)
 
 	hashtags.Get("/", h.searchHashtags)
+	hashtags.Get("/trending", h.trendingHashtags)
 	hashtags.Get("/{name}/posts", h.listByHashtag)
 }
 
@@ -442,4 +444,31 @@ func (h *Handler) listByHashtag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) trendingHashtags(w http.ResponseWriter, r *http.Request) {
+	limit := 20
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 50 {
+			httpx.WriteError(w, httpx.NewError(http.StatusBadRequest, httpx.CodeValidationError, "limit must be between 1 and 50."))
+			return
+		}
+		limit = n
+	}
+	window := 7 * 24 * time.Hour
+	if raw := r.URL.Query().Get("windowDays"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 90 {
+			httpx.WriteError(w, httpx.NewError(http.StatusBadRequest, httpx.CodeValidationError, "windowDays must be between 1 and 90."))
+			return
+		}
+		window = time.Duration(n) * 24 * time.Hour
+	}
+	result, err := h.service.TrendingHashtags(r.Context(), window, limit)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": result})
 }

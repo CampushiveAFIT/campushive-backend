@@ -294,6 +294,14 @@ func documentUniversityPaths(document *openapi.Document) {
 		Summary: "List visible posts with a hashtag", Tags: []string{"posts"}, Security: bearer,
 		Responses: map[string]any{"200": jsonResponse("Paginated posts."), "404": jsonResponse("Hashtag not found.")},
 	})
+	document.AddPath("/hashtags/trending", "get", openapi.Operation{
+		Summary: "Trending hashtags by recent post activity (default 7-day window)", Tags: []string{"posts"}, Security: bearer,
+		Responses: map[string]any{"200": jsonResponse("{items: [{name, postCount, totalCount, lastUsedAt}]}."), "401": jsonResponse("Unauthorized.")},
+	})
+	document.AddPath("/feed/trending", "get", openapi.Operation{
+		Summary: "Public posts ranked by engagement (likes/comments + recency)", Tags: []string{"posts"}, Security: bearer,
+		Responses: map[string]any{"200": jsonResponse("Paginated FeedPage of POST items."), "401": jsonResponse("Unauthorized.")},
+	})
 	document.AddPath("/posts/{id}/comments", "post", openapi.Operation{
 		Summary: "Comment on a post", Tags: []string{"posts"}, Security: bearer,
 		RequestBody: jsonBody("CreateCommentRequest"),

@@ -1284,3 +1284,53 @@ func (s *Service) ListByHashtag(ctx context.Context, viewerID, rawName string, p
 		WHERE ph."postId" = p."id" AND h."name" = $1)`
 	return s.pagedPosts(ctx, viewerID, vctx, extra, []any{name}, page)
 }
+
+// ------------------------------------------------------------------ Trending
+
+// TrendingHashtag is a hashtag ranked by recent post activity.
+type TrendingHashtag struct {
+	Name       string    `json:"name"`
+	PostCount  int       `json:"postCount"`  // posts in the window
+	TotalCount int       `json:"totalCount"` // all-time non-deleted posts
+	LastUsedAt time.Time `json:"lastUsedAt"`
+}
+
+// TrendingHashtags returns hashtags ordered by how many non-deleted posts
+// carried them within the lookback window (default 7d, max 90d).
+func (s *Service) TrendingHashtags(ctx context.Context, window time.Duration, limit int) ([]TrendingHashtag, error) {
+	if window <= 0 {
+		window = 7 * 24 * time.Hour
+	}
+	if window > 90*24*time.Hour {
+		window = 90 * 24 * time.Hour
+	}
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+	since := s.now().Add(-window)
+	rows, err := s.db.Pool.Query(ctx, `
+		SELECT h."name",
+			COUNT(*) FILTER (WHERE p."createdAt" >= $1)::int,
+			COUNT(*)::int,
+			COALESCE(MAX(p."createdAt"), h."createdAt")
+		FROM "Hashtag" h
+		JOIN "PostHashtag" ph ON ph."hashtagId" = h."id"
+		JOIN "Post" p ON p."id" = ph."postId" AND p."deletedAt" IS NULL
+		GROUP BY h."id", h."name", h."createdAt"
+		HAVING COUNT(*) FILTER (WHERE p."createdAt" >= $1) > 0
+		ORDER BY 2 DESC, 3 DESC, h."name" ASC
+		LIMIT $2`, since, limit)
+	if err != nil {
+		return nil, fmt.Errorf("trending hashtags: %w", err)
+	}
+	defer rows.Close()
+	out := make([]TrendingHashtag, 0, limit)
+	for rows.Next() {
+		var th TrendingHashtag
+		if err := rows.Scan(&th.Name, &th.PostCount, &th.TotalCount, &th.LastUsedAt); err != nil {
+			return nil, fmt.Errorf("scan trending hashtag: %w", err)
+		}
+		out = append(out, th)
+	}
+	return out, rows.Err()
+}

@@ -214,6 +214,24 @@ func (s *Service) ExploreFeed(ctx context.Context, viewerID string, limit int, c
 	return s.assemble(ctx, vctx, allPosts, allEvents, limit, cursorRaw)
 }
 
+// TrendingFeed returns public posts ranked by engagement (ScorePost only).
+// It intentionally excludes events and non-public posts.
+func (s *Service) TrendingFeed(ctx context.Context, viewerID string, limit int, cursorRaw *string) (FeedPage, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+	vctx, err := posts.LoadViewerContext(ctx, s.db, viewerID)
+	if err != nil {
+		return FeedPage{}, fmt.Errorf("load viewer context: %w", err)
+	}
+	allPosts, err := s.fetchPublicPosts(ctx, 100)
+	if err != nil {
+		return FeedPage{}, err
+	}
+	// Reuse assemble with no events: posts only, ScorePost ranking.
+	return s.assemble(ctx, vctx, allPosts, nil, limit, cursorRaw)
+}
+
 func (s *Service) assemble(
 	ctx context.Context,
 	vctx posts.ViewerContext,

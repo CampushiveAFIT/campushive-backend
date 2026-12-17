@@ -535,3 +535,53 @@ func TestFeed_MixedTypesWhenEventsExist(t *testing.T) {
 		t.Error("expected EVENT items")
 	}
 }
+
+func TestTrendingFeed_PublicPostsRankedByEngagement(t *testing.T) {
+	h, token, _ := setupMember(t, "trendfeed")
+	id := h.createPost(token, "fresh trending candidate", "PUBLIC")
+	h.createPost(token, "secret trending", "FOLLOWERS")
+
+	_, page := h.getFeed("/feed/trending?limit=50", token)
+	var found bool
+	for _, item := range page.Items {
+		if item.Type != "POST" {
+			t.Errorf("unexpected item type %q", item.Type)
+		}
+		if len(item.Post) == 0 {
+			continue
+		}
+		var post struct {
+			ID      string `json:"id"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(item.Post, &post); err != nil {
+			t.Fatalf("decode post: %v", err)
+		}
+		if post.Content == "secret trending" {
+			t.Error("private post leaked into trending")
+		}
+		if post.ID == id {
+			found = true
+			if item.Score <= 0 {
+				t.Errorf("score = %v, want > 0", item.Score)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("public post %s missing from trending", id)
+	}
+}
+
+func TestTrendingFeed_RequiresAuthAndValidLimit(t *testing.T) {
+	h, _, _ := setupMember(t, "trendauth")
+	status, body := h.request(http.MethodGet, "/feed/trending", "", "")
+	if status != http.StatusUnauthorized {
+		t.Errorf("no auth = %d, want 401: %s", status, body)
+	}
+	token := h.accessToken("trendlimit-" + uuid.NewString() + "@example.com")
+	// getFeed fatals on non-200, so use raw request for the 400 case.
+	status, body = h.request(http.MethodGet, "/feed/trending?limit=999", "", token)
+	if status != http.StatusBadRequest {
+		t.Errorf("limit=999 = %d, want 400: %s", status, body)
+	}
+}

@@ -14,6 +14,7 @@ import (
 
 	"campus-hive/backend-go/internal/database"
 	"campus-hive/backend-go/internal/httpserver"
+	"campus-hive/backend-go/internal/posts"
 	"campus-hive/backend-go/internal/ratelimit"
 	"campus-hive/backend-go/internal/routes"
 	"campus-hive/backend-go/internal/testutil"
@@ -985,6 +986,106 @@ func TestMentions_ExactDisplayNameMatch(t *testing.T) {
 	}
 	if ms[0].(map[string]any)["displayName"] != "carol" {
 		t.Errorf("displayName = %v", ms[0].(map[string]any)["displayName"])
+	}
+}
+
+// ─── Trending hashtags ───────────────────────────────────────────────────────
+
+func TestTrendingHashtags_RankedByRecentActivity(t *testing.T) {
+	h, token, _ := setupMember(t, "trendhash")
+
+	// "hot" appears twice, "cold" once — "hot" should rank first.
+	if s, b := h.createPost(token, `{"content":"first #hot","visibility":"PUBLIC"}`); s != http.StatusCreated {
+		t.Fatalf("create1 = %d: %s", s, b)
+	}
+	if s, b := h.createPost(token, `{"content":"second #hot again","visibility":"PUBLIC"}`); s != http.StatusCreated {
+		t.Fatalf("create2 = %d: %s", s, b)
+	}
+	if s, b := h.createPost(token, `{"content":"once #cold","visibility":"PUBLIC"}`); s != http.StatusCreated {
+		t.Fatalf("create3 = %d: %s", s, b)
+	}
+
+	status, body := h.request(http.MethodGet, "/hashtags/trending", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("trending = %d: %s", status, body)
+	}
+	var envelope struct {
+		Data struct {
+			Items []posts.TrendingHashtag `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body), &envelope); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	resp := envelope.Data
+	if len(resp.Items) < 2 {
+		t.Fatalf("items = %d, want >= 2: %s", len(resp.Items), body)
+	}
+	if resp.Items[0].Name != "hot" {
+		t.Errorf("first = %q, want hot", resp.Items[0].Name)
+	}
+	if resp.Items[0].PostCount != 2 || resp.Items[0].TotalCount != 2 {
+		t.Errorf("hot counts = window %d total %d, want 2/2", resp.Items[0].PostCount, resp.Items[0].TotalCount)
+	}
+	if resp.Items[1].Name != "cold" || resp.Items[1].PostCount != 1 {
+		t.Errorf("second = %+v, want cold/1", resp.Items[1])
+	}
+	if resp.Items[0].LastUsedAt.IsZero() {
+		t.Error("LastUsedAt zero")
+	}
+}
+
+func TestTrendingHashtags_ExcludesSoftDeletedAndUnknownWindow(t *testing.T) {
+	h, token, _ := setupMember(t, "trenddel")
+
+	// Create then delete a post so only deleted content carries #ghost.
+	status, resp := h.createPost(token, `{"content":"doomed #ghost","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	postID := h.postData(t, resp)["id"].(string)
+	if s, b := h.request(http.MethodDelete, "/posts/"+postID, "", token); s != http.StatusOK && s != http.StatusNoContent {
+		t.Fatalf("delete = %d: %s", s, b)
+	}
+
+	// Live post with #alive.
+	if s, b := h.createPost(token, `{"content":"ok #alive","visibility":"PUBLIC"}`); s != http.StatusCreated {
+		t.Fatalf("create2 = %d: %s", s, b)
+	}
+
+	status, body := h.request(http.MethodGet, "/hashtags/trending?windowDays=7&limit=5", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("trending = %d: %s", status, body)
+	}
+	var envelope2 struct {
+		Data struct {
+			Items []posts.TrendingHashtag `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body), &envelope2); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	names := map[string]int{}
+	for _, it := range envelope2.Data.Items {
+		names[it.Name] = it.PostCount
+	}
+	if _, ok := names["ghost"]; ok {
+		t.Errorf("ghost should be excluded (soft-deleted): %v", names)
+	}
+	if names["alive"] != 1 {
+		t.Errorf("alive count = %d, want 1: %v", names["alive"], names)
+	}
+}
+
+func TestTrendingHashtags_InvalidLimitRejected(t *testing.T) {
+	h, token, _ := setupMember(t, "trendbad")
+	status, body := h.request(http.MethodGet, "/hashtags/trending?limit=0", "", token)
+	if status != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", status, body)
+	}
+	status, body = h.request(http.MethodGet, "/hashtags/trending?windowDays=999", "", token)
+	if status != http.StatusBadRequest {
+		t.Fatalf("window status = %d, want 400: %s", status, body)
 	}
 }
 
