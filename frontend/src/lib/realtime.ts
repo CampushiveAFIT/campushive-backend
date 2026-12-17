@@ -10,6 +10,7 @@ export const REALTIME_EVENTS = {
 } as const;
 
 export interface RealtimeListeners {
+	onConnect?: () => void;
   onNotificationCreated?: (payload: NotificationItem) => void;
   onMessageCreated?: (payload: MessageItem) => void;
   onMessageUpdated?: (payload: MessageItem) => void;
@@ -26,6 +27,10 @@ class RealtimeManager {
       auth: { token: accessToken },
       transports: ['websocket', 'polling'],
       autoConnect: true,
+    });
+
+    this.socket.on('connect', () => {
+      this.listeners.onConnect?.();
     });
 
     this.socket.on(REALTIME_EVENTS.NOTIFICATION_CREATED, (payload: NotificationItem) => {
@@ -47,6 +52,9 @@ class RealtimeManager {
 
   setListeners(listeners: RealtimeListeners): void {
     this.listeners = listeners;
+    if (this.socket?.connected) {
+      this.listeners.onConnect?.();
+    }
   }
 
   disconnect(): void {

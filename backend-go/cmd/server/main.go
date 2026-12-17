@@ -15,9 +15,10 @@ import (
 	"campus-hive/backend-go/internal/logging"
 	"campus-hive/backend-go/internal/migrations"
 	"campus-hive/backend-go/internal/outbox"
+	"campus-hive/backend-go/internal/push"
 	"campus-hive/backend-go/internal/ratelimit"
-	"campus-hive/backend-go/internal/redisx"
 	"campus-hive/backend-go/internal/realtime"
+	"campus-hive/backend-go/internal/redisx"
 )
 
 func main() {
@@ -72,8 +73,9 @@ func run() error {
 	// Create realtime (Socket.IO) server
 	realtimeServer := realtime.NewServer(cfg, tokenService, logger)
 
-	// Create outbox processor
-	outboxProcessor := outbox.NewProcessor(db, realtimeServer, logger)
+	// Share Web Push delivery with the notification outbox processor.
+	pushService := push.NewService(db, cfg.WebPush, logger)
+	outboxProcessor := outbox.NewProcessor(db, realtimeServer, logger, pushService)
 
 	server := httpserver.New(httpserver.Options{
 		Config:         cfg,

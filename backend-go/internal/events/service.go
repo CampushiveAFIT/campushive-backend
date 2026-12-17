@@ -469,8 +469,8 @@ func (s *Service) Cancel(ctx context.Context, viewerID, eventID string) (EventVi
 
 		_, err = tx.Exec(ctx, `
 			INSERT INTO "DomainEvent" (
-				"id", "type", "aggregateType", "aggregateId", "actorId", "payload", "status", "attempts", "availableAt", "createdAt"
-			) VALUES ($1, 'event.cancelled', 'Event', $2, $3, $4, 'PENDING', 0, $5, $5)`,
+				"id", "type", "aggregateType", "aggregateId", "actorId", "payload", "status", "attempts", "availableAt", "createdAt", "updatedAt"
+			) VALUES ($1, 'event.cancelled', 'Event', $2, $3, $4, 'PENDING', 0, $5, $5, $5)`,
 			uuid.NewString(), eventID, viewerID, payload, now)
 		if err != nil {
 			return fmt.Errorf("insert domain event: %w", err)

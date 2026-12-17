@@ -59,6 +59,14 @@ export function App() {
 
   useEffect(() => {
     realtime.setListeners({
+      onConnect: () => {
+        // Notifications are persisted; refetch after every socket reconnect to
+        // recover events emitted while this client was offline.
+        void queryClient.invalidateQueries({ queryKey: ['notifications'] });
+        void queryClient.invalidateQueries({ queryKey: ['unread-counts'] });
+        void queryClient.invalidateQueries({ queryKey: ['conversations'] });
+        void queryClient.invalidateQueries({ queryKey: ['messages'] });
+      },
       onNotificationCreated: (notif) => {
         void queryClient.invalidateQueries({ queryKey: ['notifications'] });
         void queryClient.invalidateQueries({ queryKey: ['unread-counts'] });

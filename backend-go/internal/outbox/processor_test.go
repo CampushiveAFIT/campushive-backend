@@ -3,6 +3,7 @@ package outbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"sync"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"campus-hive/backend-go/internal/database"
+	eventsvc "campus-hive/backend-go/internal/events"
+	"campus-hive/backend-go/internal/push"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -86,12 +89,31 @@ func openOutboxTestDB(t *testing.T) *database.DB {
 			"availableAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			"lastError" TEXT,
 			"createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			"updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			"processedAt" TIMESTAMP(3)
 		)`); err != nil {
 		pool.Close()
 		_, _ = admin.Exec(ctx, `DROP SCHEMA `+pgxIdentifier(schema)+` CASCADE`)
 		admin.Close()
 		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		`CREATE TYPE "NotificationType" AS ENUM ('LIKE','COMMENT','FOLLOW','EVENT_CANCELLED')`,
+		`CREATE TABLE "User" ("id" TEXT PRIMARY KEY,"displayName" TEXT,"email" TEXT,"avatarUrl" TEXT)`,
+		`CREATE TABLE "Notification" ("id" TEXT PRIMARY KEY,"recipientId" TEXT NOT NULL,"actorId" TEXT,"type" "NotificationType" NOT NULL,"title" TEXT NOT NULL,"body" TEXT,"data" JSONB,"isRead" BOOLEAN NOT NULL DEFAULT false,"readAt" TIMESTAMP(3),"createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,"dedupeKey" TEXT UNIQUE)`,
+		`CREATE TABLE "NotificationPreference" ("userId" TEXT PRIMARY KEY,"likesEnabled" BOOLEAN NOT NULL DEFAULT true,"commentsEnabled" BOOLEAN NOT NULL DEFAULT true,"followsEnabled" BOOLEAN NOT NULL DEFAULT true,"eventUpdatesEnabled" BOOLEAN NOT NULL DEFAULT true)`,
+		`CREATE TABLE "Post" ("id" TEXT PRIMARY KEY,"authorId" TEXT NOT NULL,"deletedAt" TIMESTAMP(3))`,
+		`CREATE TABLE "Comment" ("id" TEXT PRIMARY KEY,"postId" TEXT NOT NULL,"content" TEXT NOT NULL,"deletedAt" TIMESTAMP(3))`,
+		`CREATE TABLE "Follow" ("id" TEXT PRIMARY KEY,"followerId" TEXT NOT NULL,"followingId" TEXT NOT NULL)`,
+		`CREATE TABLE "Event" ("id" TEXT PRIMARY KEY,"organizerId" TEXT NOT NULL DEFAULT '',"universityId" TEXT NOT NULL DEFAULT '',"communityId" TEXT,"title" TEXT NOT NULL DEFAULT '',"description" TEXT,"type" TEXT NOT NULL DEFAULT '',"location" TEXT,"startsAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,"endsAt" TIMESTAMP(3),"capacity" INTEGER NOT NULL DEFAULT 0,"registeredCount" INTEGER NOT NULL DEFAULT 0,"registrationDeadline" TIMESTAMP(3),"visibility" TEXT NOT NULL DEFAULT 'PUBLIC',"status" TEXT NOT NULL,"createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,"updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE TABLE "Ticket" ("id" TEXT PRIMARY KEY,"eventId" TEXT NOT NULL,"userId" TEXT NOT NULL,"status" TEXT NOT NULL)`,
+	} {
+		if _, err := pool.Exec(ctx, statement); err != nil {
+			pool.Close()
+			_, _ = admin.Exec(ctx, `DROP SCHEMA `+pgxIdentifier(schema)+` CASCADE`)
+			admin.Close()
+			t.Fatal(err)
+		}
 	}
 	db := &database.DB{Pool: pool}
 	t.Cleanup(func() {
@@ -111,6 +133,16 @@ func insertTestEvent(t *testing.T, db *database.DB, id string, now time.Time) {
 	_, err := db.Pool.Exec(context.Background(), `
 		INSERT INTO "DomainEvent" ("id","type","aggregateType","aggregateId","payload","availableAt","createdAt")
 		VALUES ($1,'test.event','Test',$1,'{}'::jsonb,$2,$2)`, id, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func insertDomainEvent(t *testing.T, db *database.DB, id, kind string, actorID *string, payload string, now time.Time) {
+	t.Helper()
+	_, err := db.Pool.Exec(context.Background(), `
+		INSERT INTO "DomainEvent" ("id","type","aggregateType","aggregateId","actorId","payload","availableAt","createdAt","updatedAt")
+		VALUES ($1,$2,'Test',$1,$3,$4::jsonb,$5,$5,$5)`, id, kind, actorID, payload, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,6 +206,12 @@ func TestExpiredClaimCanBeRecovered(t *testing.T) {
 	if err != nil || len(second) != 1 || second[0].ID != id {
 		t.Fatalf("recovered claim = %#v, err %v", second, err)
 	}
+	if err := p.markDone(context.Background(), first[0]); !errors.Is(err, errClaimLost) {
+		t.Fatalf("expired worker acknowledgement error = %v, want claim-lost", err)
+	}
+	if err := p.markDone(context.Background(), second[0]); err != nil {
+		t.Fatalf("current worker acknowledgement: %v", err)
+	}
 }
 
 func TestRetryExhaustionLeavesTerminalFailure(t *testing.T) {
@@ -222,5 +260,196 @@ func TestCompletedEventCannotBeProcessedAgain(t *testing.T) {
 	}
 	if n, err := p.ProcessBatch(context.Background(), 1); err != nil || n != 0 || calls != 1 {
 		t.Fatalf("second ProcessBatch = %d calls=%d err=%v; want 0 calls=1", n, calls, err)
+	}
+}
+
+type recordingEmitter struct {
+	mu         sync.Mutex
+	userIDs    []string
+	failedOnce bool
+	calls      int
+}
+
+func (e *recordingEmitter) EmitToUser(userID string, _ any) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.calls++
+	if e.failedOnce {
+		e.failedOnce = false
+		return errors.New("temporary realtime failure")
+	}
+	e.userIDs = append(e.userIDs, userID)
+	return nil
+}
+func (e *recordingEmitter) EmitMessageCreated([]string, any) {}
+func (e *recordingEmitter) EmitMessageUpdated([]string, any) {}
+func (e *recordingEmitter) EmitMessageDeleted([]string, any) {}
+
+type recordingPusher struct {
+	mu       sync.Mutex
+	calls    []string
+	failNext bool
+}
+
+func (p *recordingPusher) SendToUser(_ context.Context, userID string, _ push.Payload) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls = append(p.calls, userID)
+	if p.failNext {
+		p.failNext = false
+		return errors.New("temporary push failure")
+	}
+	return nil
+}
+
+func TestNotificationDomainEventsAndPushRecoveryEndToEnd(t *testing.T) {
+	db := openOutboxTestDB(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	for _, row := range []struct{ id, name string }{{"actor", "Amina"}, {"post-owner", "Tunde"}, {"follower-owner", "Zara"}, {"ticket-holder", "Bola"}} {
+		if _, err := db.Pool.Exec(context.Background(), `INSERT INTO "User" ("id","displayName","email") VALUES ($1,$2,$3)`, row.id, row.name, row.id+"@example.test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, seed := range []string{
+		`INSERT INTO "Post" ("id","authorId") VALUES ('post-like','post-owner'),('post-comment','post-owner')`,
+		`INSERT INTO "Comment" ("id","postId","content") VALUES ('comment-1','post-comment','Nice work')`,
+		`INSERT INTO "Follow" ("id","followerId","followingId") VALUES ('follow-1','actor','follower-owner')`,
+		`INSERT INTO "Event" ("id","status") VALUES ('event-1','CANCELLED')`,
+		`INSERT INTO "Ticket" ("id","eventId","userId","status") VALUES ('ticket-1','event-1','ticket-holder','ACTIVE')`,
+	} {
+		if _, err := db.Pool.Exec(context.Background(), seed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	actorID := "actor"
+	events := []struct{ kind, payload string }{
+		{"post.liked", `{"postId":"post-like","likeId":"like-1"}`},
+		{"post.commented", `{"postId":"post-comment","commentId":"comment-1"}`},
+		{"user.followed", `{"followerId":"actor","followingId":"follower-owner","followId":"follow-1"}`},
+		{"event.cancelled", `{"eventId":"event-1","title":"Study Night"}`},
+	}
+	for i, event := range events {
+		insertDomainEvent(t, db, fmt.Sprintf("source-%d", i), event.kind, &actorID, event.payload, now)
+	}
+	realtime := &recordingEmitter{failedOnce: true}
+	pusher := &recordingPusher{failNext: true}
+	p := NewProcessor(db, realtime, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), pusher)
+	p.SetClock(func() time.Time { return now })
+	if n, err := p.ProcessBatch(context.Background(), 4); err != nil || n != 4 {
+		t.Fatalf("source events ProcessBatch = %d, %v; want 4, nil", n, err)
+	}
+	var notificationsCount, deliveryCount int
+	if err := db.Pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM "Notification"`).Scan(&notificationsCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM "DomainEvent" WHERE "type" LIKE 'notification.%'`).Scan(&deliveryCount); err != nil {
+		t.Fatal(err)
+	}
+	if notificationsCount != 4 || deliveryCount != 8 {
+		t.Fatalf("created notifications=%d delivery events=%d; want 4 and 8", notificationsCount, deliveryCount)
+	}
+
+	// Simulate a worker dying after notification commit but before acknowledging
+	// the source event. Replaying its handler must not create another intent.
+	if err := p.processEvent(context.Background(), DomainEventRow{
+		ID: "source-0", Type: "post.liked", ActorID: &actorID,
+		Payload: []byte(`{"postId":"post-like","likeId":"like-1"}`),
+	}); err != nil {
+		t.Fatalf("replay source handler: %v", err)
+	}
+	if err := db.Pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM "Notification"`).Scan(&notificationsCount); err != nil || notificationsCount != 4 {
+		t.Fatalf("notification count after source replay = %d, err %v; want 4", notificationsCount, err)
+	}
+
+	// Advance the shared worker/service clock past just-committed delivery rows.
+	now = time.Now().UTC().Add(time.Second)
+	if n, err := p.ProcessBatch(context.Background(), 8); err != nil || n != 6 {
+		t.Fatalf("delivery batch = %d, %v; want 6 successes and two scheduled retries", n, err)
+	}
+	var retryAt time.Time
+	if err := db.Pool.QueryRow(context.Background(), `SELECT MAX("availableAt") FROM "DomainEvent" WHERE "type" LIKE 'notification.%' AND "status"='PENDING'`).Scan(&retryAt); err != nil {
+		t.Fatal(err)
+	}
+	now = retryAt.Add(time.Millisecond)
+	if n, err := p.ProcessBatch(context.Background(), 2); err != nil || n != 2 {
+		t.Fatalf("delivery retries = %d, %v; want 2, nil", n, err)
+	}
+	var failed, done int
+	if err := db.Pool.QueryRow(context.Background(), `SELECT COUNT(*) FILTER (WHERE "status"='FAILED'), COUNT(*) FILTER (WHERE "status"='DONE') FROM "DomainEvent" WHERE "type" LIKE 'notification.%'`).Scan(&failed, &done); err != nil {
+		t.Fatal(err)
+	}
+	if failed != 0 || done != 8 {
+		t.Fatalf("delivery terminal states: FAILED=%d DONE=%d; want 0 and 8", failed, done)
+	}
+	if realtime.calls != 5 || len(realtime.userIDs) != 4 || len(pusher.calls) != 5 {
+		t.Fatalf("realtime attempts=%d successes=%d push attempts=%d; want 5, 4, and 5", realtime.calls, len(realtime.userIDs), len(pusher.calls))
+	}
+}
+
+func TestNotificationAndDeliveryIntentsRollbackTogether(t *testing.T) {
+	db := openOutboxTestDB(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	for _, row := range []struct{ id, name string }{{"actor", "Amina"}, {"post-owner", "Tunde"}} {
+		if _, err := db.Pool.Exec(context.Background(), `INSERT INTO "User" ("id","displayName","email") VALUES ($1,$2,$3)`, row.id, row.name, row.id+"@example.test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Pool.Exec(context.Background(), `INSERT INTO "Post" ("id","authorId") VALUES ('post-atomic','post-owner')`); err != nil {
+		t.Fatal(err)
+	}
+	actorID := "actor"
+	insertDomainEvent(t, db, "source-atomic", "post.liked", &actorID, `{"postId":"post-atomic","likeId":"like-atomic"}`, now)
+	if _, err := db.Pool.Exec(context.Background(), `ALTER TABLE "DomainEvent" ADD CONSTRAINT reject_push_delivery CHECK ("type" <> 'notification.push')`); err != nil {
+		t.Fatal(err)
+	}
+	p := NewProcessor(db, &recordingEmitter{}, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), &recordingPusher{})
+	p.SetClock(func() time.Time { return now })
+	if n, err := p.ProcessBatch(context.Background(), 1); err != nil || n != 0 {
+		t.Fatalf("faulted source ProcessBatch = %d, %v; want 0, nil", n, err)
+	}
+	var count int
+	if err := db.Pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM "Notification"`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("notifications after rolled-back transaction = %d, err %v; want 0", count, err)
+	}
+	if err := db.Pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM "DomainEvent" WHERE "type" LIKE 'notification.%'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("delivery intents after rolled-back transaction = %d, err %v; want 0", count, err)
+	}
+	if _, err := db.Pool.Exec(context.Background(), `ALTER TABLE "DomainEvent" DROP CONSTRAINT reject_push_delivery`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Pool.QueryRow(context.Background(), `SELECT "availableAt" FROM "DomainEvent" WHERE "id"='source-atomic'`).Scan(&now); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Millisecond)
+	if n, err := p.ProcessBatch(context.Background(), 1); err != nil || n != 1 {
+		t.Fatalf("recovered source ProcessBatch = %d, %v; want 1, nil", n, err)
+	}
+	if err := db.Pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM "Notification"`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("notifications after successful retry = %d, err %v; want 1", count, err)
+	}
+	if err := db.Pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM "DomainEvent" WHERE "type" LIKE 'notification.%'`).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("delivery intents after successful retry = %d, err %v; want 2", count, err)
+	}
+}
+
+func TestEventCancellationWritesRequiredOutboxUpdatedAt(t *testing.T) {
+	db := openOutboxTestDB(t)
+	ctx := context.Background()
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO "User" ("id","displayName","email") VALUES ('organizer','Organizer','organizer@example.test')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO "Event" ("id","organizerId","universityId","title","type","status") VALUES ('cancel-me','organizer','university','Campus Meetup','SOCIAL','PUBLISHED')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eventsvc.NewService(db).Cancel(ctx, "organizer", "cancel-me"); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	var status string
+	var updatedAt time.Time
+	if err := db.Pool.QueryRow(ctx, `SELECT "status","updatedAt" FROM "DomainEvent" WHERE "type"='event.cancelled'`).Scan(&status, &updatedAt); err != nil {
+		t.Fatal(err)
+	}
+	if status != "PENDING" || updatedAt.IsZero() {
+		t.Fatalf("cancellation outbox status=%s updatedAt=%s", status, updatedAt)
 	}
 }

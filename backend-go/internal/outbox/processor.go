@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
 	"campus-hive/backend-go/internal/database"
+	"campus-hive/backend-go/internal/notifications"
 	"campus-hive/backend-go/internal/realtime"
 
 	"github.com/jackc/pgx/v5"
@@ -33,11 +35,12 @@ type DomainEventRow struct {
 
 // Processor processes domain events from the outbox.
 type Processor struct {
-	db       *database.DB
-	realtime realtime.Emitter
-	logger   *slog.Logger
-	now      func() time.Time
-	handlers map[string]EventHandler
+	db            *database.DB
+	realtime      realtime.Emitter
+	logger        *slog.Logger
+	now           func() time.Time
+	handlers      map[string]EventHandler
+	notifications *notifications.Service
 }
 
 const (
@@ -46,17 +49,25 @@ const (
 	maxRetryDelay = 15 * time.Minute
 )
 
+var errClaimLost = errors.New("outbox event claim was lost")
+
 // EventHandler handles a specific domain event type.
 type EventHandler func(ctx context.Context, event DomainEventRow) error
 
 // NewProcessor creates a new outbox processor.
-func NewProcessor(db *database.DB, rt realtime.Emitter, logger *slog.Logger) *Processor {
+
+func NewProcessor(db *database.DB, rt realtime.Emitter, logger *slog.Logger, pushers ...notifications.Pusher) *Processor {
+	notificationService := notifications.NewService(db).WithRealtime(rt)
+	if len(pushers) > 0 && pushers[0] != nil {
+		notificationService.WithPush(pushers[0])
+	}
 	p := &Processor{
-		db:       db,
-		realtime: rt,
-		logger:   logger,
-		now:      time.Now,
-		handlers: make(map[string]EventHandler),
+		db:            db,
+		realtime:      rt,
+		logger:        logger,
+		now:           time.Now,
+		handlers:      make(map[string]EventHandler),
+		notifications: notificationService,
 	}
 	p.registerDefaultHandlers()
 	return p
@@ -67,6 +78,15 @@ func (p *Processor) registerDefaultHandlers() {
 	p.handlers["message.created"] = p.handleMessageCreated
 	p.handlers["message.updated"] = p.handleMessageUpdated
 	p.handlers["message.deleted"] = p.handleMessageDeleted
+	for _, eventType := range []string{"post.liked", "post.commented", "user.followed", "event.cancelled"} {
+		p.handlers[eventType] = func(ctx context.Context, event DomainEventRow) error {
+			return p.notifications.HandleDomainEvent(ctx, notifications.DomainEvent{
+				ID: event.ID, Type: event.Type, ActorID: event.ActorID, Payload: event.Payload,
+			})
+		}
+	}
+	p.handlers["notification.realtime"] = p.handleNotificationRealtime
+	p.handlers["notification.push"] = p.handleNotificationPush
 }
 
 // RegisterHandler registers a custom event handler.
@@ -97,7 +117,7 @@ func (p *Processor) ProcessBatch(ctx context.Context, batchSize int) (int, error
 				batchErr = errors.Join(batchErr, markErr)
 			}
 		} else {
-			if err := p.markDone(ctx, e.ID); err != nil {
+			if err := p.markDone(ctx, e); err != nil {
 				batchErr = errors.Join(batchErr, err)
 			} else {
 				processed++
@@ -150,20 +170,58 @@ func (p *Processor) processEvent(ctx context.Context, event DomainEventRow) erro
 	handler, ok := p.handlers[event.Type]
 	if !ok {
 		p.logger.Warn("no handler for domain event type", "type", event.Type)
-		return nil // Don't fail - just skip unknown types
+		return fmt.Errorf("no handler for domain event type %q", event.Type)
 	}
 	return handler(ctx, event)
 }
 
+type notificationDeliveryPayload struct {
+	NotificationID string `json:"notificationId"`
+	RecipientID    string `json:"recipientId"`
+}
+
+func decodeNotificationDelivery(payload json.RawMessage) (notificationDeliveryPayload, error) {
+	var delivery notificationDeliveryPayload
+	if err := json.Unmarshal(payload, &delivery); err != nil {
+		return delivery, err
+	}
+	if delivery.NotificationID == "" || delivery.RecipientID == "" {
+		return delivery, errors.New("notification delivery payload is missing notificationId or recipientId")
+	}
+	return delivery, nil
+}
+
+func (p *Processor) handleNotificationRealtime(ctx context.Context, event DomainEventRow) error {
+	delivery, err := decodeNotificationDelivery(event.Payload)
+	if err != nil {
+		return err
+	}
+	return p.notifications.DeliverRealtime(ctx, delivery.NotificationID, delivery.RecipientID)
+}
+
+func (p *Processor) handleNotificationPush(ctx context.Context, event DomainEventRow) error {
+	delivery, err := decodeNotificationDelivery(event.Payload)
+	if err != nil {
+		return err
+	}
+	return p.notifications.DeliverPush(ctx, delivery.NotificationID, delivery.RecipientID)
+}
+
 // markDone marks an event as processed.
-func (p *Processor) markDone(ctx context.Context, eventID string) error {
-	_, err := p.db.Pool.Exec(ctx, `
+func (p *Processor) markDone(ctx context.Context, event DomainEventRow) error {
+	tag, err := p.db.Pool.Exec(ctx, `
 		UPDATE "DomainEvent"
 		SET "status" = 'DONE', "processedAt" = $2
-		WHERE "id" = $1`,
-		eventID, p.now(),
+		WHERE "id" = $1 AND "status" = 'PROCESSING' AND "availableAt" = $3`,
+		event.ID, p.now(), event.AvailableAt,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errClaimLost
+	}
+	return nil
 }
 
 // markFailed marks an event as failed and increments attempts.
@@ -175,11 +233,17 @@ func (p *Processor) markFailed(ctx context.Context, event DomainEventRow, errorM
 		status = "FAILED"
 		availableAt = p.now()
 	}
-	_, err := p.db.Pool.Exec(ctx, `
+	tag, err := p.db.Pool.Exec(ctx, `
 		UPDATE "DomainEvent"
 		SET "status" = $2::"DomainEventStatus", "attempts" = $3, "lastError" = $4, "availableAt" = $5
-		WHERE "id" = $1`, event.ID, status, attempt, errorMsg, availableAt)
-	return err
+		WHERE "id" = $1 AND "status" = 'PROCESSING' AND "availableAt" = $6`, event.ID, status, attempt, errorMsg, availableAt, event.AvailableAt)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errClaimLost
+	}
+	return nil
 }
 
 func retryDelay(attempt int) time.Duration {
@@ -392,6 +456,7 @@ func messageToMap(m messageRow) map[string]any {
 // SetClock sets a custom clock function for testing.
 func (p *Processor) SetClock(now func() time.Time) {
 	p.now = now
+	p.notifications.SetClock(now)
 }
 
 // sqlNullString converts a string pointer to sql.NullString.

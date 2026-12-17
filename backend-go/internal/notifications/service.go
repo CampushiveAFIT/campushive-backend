@@ -26,17 +26,24 @@ type Service struct {
 
 // Emitter is the interface for emitting realtime events.
 type Emitter interface {
-	EmitToUser(userID string, payload any)
+	EmitToUser(userID string, payload any) error
 }
 
 // Pusher is the interface for delivering Web Push notifications.
 type Pusher interface {
-	SendToUser(ctx context.Context, userID string, payload push.Payload)
+	SendToUser(ctx context.Context, userID string, payload push.Payload) error
 }
 
 // NewService constructs a Service.
 func NewService(db *database.DB) *Service {
 	return &Service{db: db, now: time.Now}
+}
+
+// SetClock replaces the service clock, primarily for deterministic outbox tests.
+func (s *Service) SetClock(now func() time.Time) {
+	if now != nil {
+		s.now = now
+	}
 }
 
 // WithRealtime sets the realtime emitter for emitting notifications.
@@ -86,84 +93,119 @@ type CreateInput struct {
 	DedupeKey   string
 }
 
-// Create creates a notification and emits a realtime event.
-// Best-effort realtime delivery: logs warning on failure, doesn't fail the creation.
+// Create persists a notification and durable realtime/push delivery events in
+// one transaction. Delivery is performed by the outbox worker after commit.
 func (s *Service) Create(ctx context.Context, input CreateInput) (NotificationView, error) {
 	now := s.now()
 	id := uuid.NewString()
-
-	_, err := s.db.Pool.Exec(ctx,
-		`INSERT INTO "Notification" ("id","recipientId","actorId","type","title","body","data","isRead","createdAt","dedupeKey")
-		VALUES ($1,$2,$3,$4,$5,$6,$7,false,$8,$9)
-		ON CONFLICT ("dedupeKey") DO NOTHING`,
-		id, input.RecipientID, input.ActorID, input.Type, input.Title, input.Body, input.Data, now, input.DedupeKey)
-	if err != nil {
-		return NotificationView{}, fmt.Errorf("create notification: %w", err)
+	var dedupeKey any
+	if input.DedupeKey != "" {
+		dedupeKey = input.DedupeKey
 	}
-
-	// Fetch the created notification with actor join
-	var nr notificationRow
-	err = s.db.Pool.QueryRow(ctx,
-		`SELECT `+notificationColumns+`
-		FROM "Notification" n
-		LEFT JOIN "User" u ON u."id" = n."actorId"
-		WHERE n."id" = $1`, id).Scan(
-		&nr.ID, &nr.Type, &nr.Title, &nr.Body, &nr.Data, &nr.IsRead, &nr.ReadAt, &nr.CreatedAt,
-		&nr.ActorID, &nr.ActorName, &nr.ActorAvatar)
-	if err != nil {
+	err := s.db.InTx(ctx, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx,
+			`INSERT INTO "Notification" ("id","recipientId","actorId","type","title","body","data","isRead","createdAt","dedupeKey")
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,false,$8,$9)
+			 ON CONFLICT ("dedupeKey") DO NOTHING RETURNING "id"`,
+			id, input.RecipientID, input.ActorID, input.Type, input.Title, input.Body, input.Data, now, dedupeKey).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) {
-			// Notification was not created due to dedupeKey conflict
-			// Fetch existing notification
-			err = s.db.Pool.QueryRow(ctx,
-				`SELECT `+notificationColumns+`
-				FROM "Notification" n
-				LEFT JOIN "User" u ON u."id" = n."actorId"
-				WHERE n."dedupeKey" = $1`, input.DedupeKey).Scan(
-				&nr.ID, &nr.Type, &nr.Title, &nr.Body, &nr.Data, &nr.IsRead, &nr.ReadAt, &nr.CreatedAt,
-				&nr.ActorID, &nr.ActorName, &nr.ActorAvatar)
-			if err != nil {
-				return NotificationView{}, fmt.Errorf("fetch existing notification: %w", err)
+			if input.DedupeKey == "" {
+				return fmt.Errorf("notification insert returned no row without a dedupe key")
 			}
-			// Return existing notification without emitting (already emitted on first create)
-			return toNotificationView(nr), nil
+			return tx.QueryRow(ctx, `SELECT "id" FROM "Notification" WHERE "dedupeKey" = $1`, input.DedupeKey).Scan(&id)
 		}
-		return NotificationView{}, fmt.Errorf("fetch created notification: %w", err)
+		if err != nil {
+			return fmt.Errorf("create notification: %w", err)
+		}
+		return s.enqueueDeliveries(ctx, tx, id, input.RecipientID, now)
+	})
+	if err != nil {
+		return NotificationView{}, err
 	}
+	return s.getByID(ctx, id)
+}
 
-	view := toNotificationView(nr)
-
-	// Emit realtime notification (best-effort)
-	if s.realtime != nil {
-		s.realtime.EmitToUser(input.RecipientID, view)
+func (s *Service) enqueueDeliveries(ctx context.Context, tx pgx.Tx, notificationID, recipientID string, now time.Time) error {
+	payload, err := json.Marshal(map[string]string{"notificationId": notificationID, "recipientId": recipientID})
+	if err != nil {
+		return fmt.Errorf("marshal notification delivery: %w", err)
 	}
-
-	// Deliver Web Push notification to subscribed devices (best-effort, async)
+	kinds := []string{"notification.realtime"}
 	if s.pusher != nil {
-		body := ""
-		if input.Body != nil {
-			body = *input.Body
-		}
-		targetURL := "/notifications"
-		var dataMap map[string]any
-		if len(input.Data) > 0 && json.Unmarshal(input.Data, &dataMap) == nil {
-			if postID, ok := dataMap["postId"].(string); ok && postID != "" {
-				targetURL = "/posts/" + postID
-			} else if eventID, ok := dataMap["eventId"].(string); ok && eventID != "" {
-				targetURL = "/events/" + eventID
-			}
-		}
-		go func(recipientID string, payload push.Payload) {
-			pushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			s.pusher.SendToUser(pushCtx, recipientID, payload)
-		}(input.RecipientID, push.Payload{
-			Title: input.Title,
-			Body:  body,
-			URL:   targetURL,
-		})
+		kinds = append(kinds, "notification.push")
 	}
+	for _, kind := range kinds {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO "DomainEvent" ("id","type","aggregateType","aggregateId","payload","status","attempts","availableAt","createdAt","updatedAt")
+			VALUES ($1,$2,'Notification',$3,$4::jsonb,'PENDING',0,$5,$5,$5)`,
+			uuid.NewString(), kind, notificationID, payload, now); err != nil {
+			return fmt.Errorf("enqueue %s delivery: %w", kind, err)
+		}
+	}
+	return nil
+}
 
-	return view, nil
+func (s *Service) getByID(ctx context.Context, id string) (NotificationView, error) {
+	nr, err := scanNotification(s.db.Pool.QueryRow(ctx,
+		`SELECT `+notificationColumns+` FROM "Notification" n LEFT JOIN "User" u ON u."id" = n."actorId" WHERE n."id" = $1`, id))
+	if err != nil {
+		return NotificationView{}, fmt.Errorf("fetch notification: %w", err)
+	}
+	return toNotificationView(nr), nil
+}
+
+// DeliverRealtime rehydrates a notification from durable storage before emitting it.
+func (s *Service) DeliverRealtime(ctx context.Context, notificationID, recipientID string) error {
+	view, err := s.getByID(ctx, notificationID)
+	if err != nil {
+		return err
+	}
+	var owner string
+	if err := s.db.Pool.QueryRow(ctx, `SELECT "recipientId" FROM "Notification" WHERE "id" = $1`, notificationID).Scan(&owner); err != nil {
+		return fmt.Errorf("load notification recipient: %w", err)
+	}
+	if owner != recipientID {
+		return fmt.Errorf("notification delivery recipient mismatch")
+	}
+	if s.realtime != nil {
+		return s.realtime.EmitToUser(recipientID, view)
+	}
+	return nil
+}
+
+// DeliverPush sends a durable push intent. Transient provider errors are returned
+// so the outbox can retry; the notification remains available in the inbox.
+func (s *Service) DeliverPush(ctx context.Context, notificationID, recipientID string) error {
+	if s.pusher == nil {
+		return nil
+	}
+	view, err := s.getByID(ctx, notificationID)
+	if err != nil {
+		return err
+	}
+	var owner string
+	if err := s.db.Pool.QueryRow(ctx, `SELECT "recipientId" FROM "Notification" WHERE "id" = $1`, notificationID).Scan(&owner); err != nil {
+		return fmt.Errorf("load notification recipient: %w", err)
+	}
+	if owner != recipientID {
+		return fmt.Errorf("notification delivery recipient mismatch")
+	}
+	body := ""
+	if view.Body != nil {
+		body = *view.Body
+	}
+	targetURL := "/notifications"
+	var dataMap map[string]any
+	if len(view.Data) > 0 && json.Unmarshal(view.Data, &dataMap) == nil {
+		if postID, ok := dataMap["postId"].(string); ok && postID != "" {
+			targetURL = "/posts/" + postID
+		} else if eventID, ok := dataMap["eventId"].(string); ok && eventID != "" {
+			targetURL = "/events/" + eventID
+		}
+	}
+	pushCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return s.pusher.SendToUser(pushCtx, recipientID, push.Payload{Title: view.Title, Body: body, URL: targetURL})
 }
 
 // List returns a cursor-paginated list of notifications for viewerID.
