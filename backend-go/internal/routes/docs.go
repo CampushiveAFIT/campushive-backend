@@ -2,6 +2,61 @@ package routes
 
 import "campus-hive/backend-go/internal/openapi"
 
+func documentModerationPaths(document *openapi.Document) {
+	bearer := []map[string][]any{{"access-token": {}}}
+
+	document.AddPath("/reports", "post", openapi.Operation{
+		Summary:     "Create a moderation report",
+		Tags:        []string{"moderation"},
+		Security:    bearer,
+		RequestBody: jsonBody("CreateReportRequest"),
+		Responses: map[string]any{
+			"201": jsonResponse("Report created."),
+			"400": jsonResponse("Invalid report."),
+			"404": jsonResponse("Report target not found."),
+			"409": jsonResponse("An open report already exists."),
+		},
+	})
+	document.AddPath("/moderation/reports", "get", openapi.Operation{
+		Summary:  "List moderation reports",
+		Tags:     []string{"moderation"},
+		Security: bearer,
+		Parameters: []map[string]any{
+			{"name": "status", "in": "query", "required": false, "schema": map[string]any{"type": "string", "enum": []string{"OPEN", "REVIEWED", "ACTIONED", "DISMISSED"}}},
+		},
+		Responses: map[string]any{
+			"200": jsonResponse("Report queue."),
+			"403": jsonResponse("Global moderator role required."),
+		},
+	})
+	document.AddPath("/moderation/reports/{id}", "patch", openapi.Operation{
+		Summary:     "Resolve a moderation report",
+		Tags:        []string{"moderation"},
+		Security:    bearer,
+		Parameters:  []map[string]any{{"name": "id", "in": "path", "required": true, "schema": map[string]any{"type": "string", "format": "uuid"}}},
+		RequestBody: jsonBody("ResolveReportRequest"),
+		Responses: map[string]any{
+			"200": jsonResponse("Resolved report."),
+			"400": jsonResponse("Invalid resolution."),
+			"403": jsonResponse("Global moderator role required."),
+			"404": jsonResponse("Report not found."),
+		},
+	})
+	document.AddPath("/moderation/users/{id}/suspend", "post", openapi.Operation{
+		Summary:     "Suspend a user and revoke active sessions",
+		Tags:        []string{"moderation"},
+		Security:    bearer,
+		Parameters:  []map[string]any{{"name": "id", "in": "path", "required": true, "schema": map[string]any{"type": "string", "format": "uuid"}}},
+		RequestBody: jsonBody("SuspendUserRequest"),
+		Responses: map[string]any{
+			"200": jsonResponse("User suspended."),
+			"400": jsonResponse("Invalid suspension."),
+			"403": jsonResponse("Global moderator role required."),
+			"404": jsonResponse("User not found."),
+		},
+	})
+}
+
 func jsonBody(ref string) map[string]any {
 	return map[string]any{
 		"required": true,

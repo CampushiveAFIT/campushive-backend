@@ -44,7 +44,7 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 
 	// Every controller below is guarded by JwtAccessGuard in the legacy
 	// reference, so each shared prefix is mounted once with its guard.
-	guard := identity.Authenticate(tokens)
+	guard := identity.Authenticate(auth.NewActiveAccountVerifier(tokens, deps.DB))
 	usersAPI := routex.Authed(api, "/users", guard)
 	universitiesAPI := routex.Authed(api, "/universities", guard)
 	communitiesAPI := routex.Authed(api, "/communities", guard)
@@ -59,7 +59,7 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	feedAPI := routex.Authed(api, "/feed", guard)
 	searchAPI := routex.Authed(api, "/search", guard)
 	reportsAPI := routex.Authed(api, "/reports", guard)
-	moderationAPI := routex.Authed(api, "/moderation", guard, identity.RequireRoles("MODERATOR", "UNIVERSITY_ADMIN"))
+	moderationAPI := routex.Authed(api, "/moderation", guard, identity.RequireRoles("MODERATOR"))
 
 	authHandler.Register(api, tokens)
 	userHandler.Register(usersAPI)
@@ -78,4 +78,5 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	documentAuthPaths(document)
 	documentUserPaths(document)
 	documentUniversityPaths(document)
+	documentModerationPaths(document)
 }
