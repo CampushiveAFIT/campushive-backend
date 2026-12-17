@@ -904,3 +904,81 @@ func (s *Service) DeleteComment(ctx context.Context, viewerID, commentID string)
 	}
 	return map[string]bool{"deleted": true}, nil
 }
+
+// ------------------------------------------------------------------ Search by content
+
+// SearchVisiblePosts returns up to limit non-deleted posts whose content
+// matches q (case-insensitive substring), filtered by vctx visibility and
+// blocks, with likedByMe populated for vctx.UserID. Used by the search API.
+func SearchVisiblePosts(ctx context.Context, db *database.DB, vctx ViewerContext, q string, limit int) ([]PostView, error) {
+	rows, err := db.Pool.Query(ctx, `
+		SELECT `+postColumns+`
+		`+postJoins+`
+		WHERE p."deletedAt" IS NULL AND p."content" ILIKE '%' || $1 || '%'
+		ORDER BY p."createdAt" DESC, p."id" DESC
+		LIMIT $2`, q, limit)
+	if err != nil {
+		return nil, fmt.Errorf("search posts: %w", err)
+	}
+	defer rows.Close()
+
+	var matched []postRow
+	for rows.Next() {
+		p, err := scanPostRow(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan post: %w", err)
+		}
+		if !CanViewPost(vctx, PostAccess{
+			AuthorID:     p.AuthorID,
+			UniversityID: p.UniversityID,
+			CommunityID:  p.CommunityID,
+			Visibility:   p.Visibility,
+			DeletedAt:    p.DeletedAt,
+		}) {
+			continue
+		}
+		matched = append(matched, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate posts: %w", err)
+	}
+	if len(matched) == 0 {
+		return []PostView{}, nil
+	}
+
+	liked := map[string]bool{}
+	if vctx.UserID != "" {
+		args := make([]any, 0, len(matched)+1)
+		args = append(args, vctx.UserID)
+		in := ""
+		for i, p := range matched {
+			if i > 0 {
+				in += ","
+			}
+			args = append(args, p.ID)
+			in += fmt.Sprintf("$%d", len(args))
+		}
+		lrows, err := db.Pool.Query(ctx,
+			`SELECT "postId" FROM "Like" WHERE "userId" = $1 AND "postId" IN (`+in+`)`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("load likes: %w", err)
+		}
+		defer lrows.Close()
+		for lrows.Next() {
+			var pid string
+			if err := lrows.Scan(&pid); err != nil {
+				return nil, fmt.Errorf("scan like: %w", err)
+			}
+			liked[pid] = true
+		}
+		if err := lrows.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	out := make([]PostView, 0, len(matched))
+	for _, p := range matched {
+		out = append(out, toPostView(p, liked[p.ID], vctx))
+	}
+	return out, nil
+}

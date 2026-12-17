@@ -24,6 +24,7 @@ type rawPost struct {
 	AuthorAvatar *string
 	UniversityID string
 	CommunityID  *string
+	EventID      *string
 	Content      string
 	Visibility   string
 	LikeCount    int
@@ -348,7 +349,8 @@ func (s *Service) assemble(
 		if ps.isPost {
 			p := ps.postRow
 			pv := posts.PostView{
-				ID: p.ID,
+				ID:       p.ID,
+				AuthorID: p.AuthorID,
 				Author: posts.PostAuthor{
 					ID:          p.AuthorID,
 					DisplayName: p.AuthorName,
@@ -356,12 +358,14 @@ func (s *Service) assemble(
 				},
 				UniversityID: p.UniversityID,
 				CommunityID:  p.CommunityID,
+				EventID:      p.EventID,
 				Content:      p.Content,
 				Visibility:   p.Visibility,
 				LikeCount:    p.LikeCount,
 				CommentCount: p.CommentCount,
 				LikedByMe:    likedSet[p.ID],
 				Event:        nil,
+				DeletedAt:    p.DeletedAt,
 				CreatedAt:    p.CreatedAt,
 				UpdatedAt:    p.UpdatedAt,
 			}
@@ -496,7 +500,7 @@ func (s *Service) fetchPostsByAuthors(ctx context.Context, authorIDs []string) (
 	}
 	return s.scanPosts(ctx, `
 		SELECT p."id", p."authorId", u."displayName", u."avatarUrl", p."universityId", p."communityId",
-		       p."content", p."visibility", p."likeCount", p."commentCount", p."deletedAt", p."createdAt", p."updatedAt"
+		       p."eventId", p."content", p."visibility", p."likeCount", p."commentCount", p."deletedAt", p."createdAt", p."updatedAt"
 		FROM "Post" p
 		JOIN "User" u ON u."id" = p."authorId"
 		WHERE p."authorId" = ANY($1) AND p."deletedAt" IS NULL
@@ -510,7 +514,7 @@ func (s *Service) fetchPostsForUniversities(ctx context.Context, uniIDs []string
 	}
 	return s.scanPosts(ctx, `
 		SELECT p."id", p."authorId", u."displayName", u."avatarUrl", p."universityId", p."communityId",
-		       p."content", p."visibility", p."likeCount", p."commentCount", p."deletedAt", p."createdAt", p."updatedAt"
+		       p."eventId", p."content", p."visibility", p."likeCount", p."commentCount", p."deletedAt", p."createdAt", p."updatedAt"
 		FROM "Post" p
 		JOIN "User" u ON u."id" = p."authorId"
 		WHERE p."universityId" = ANY($1) AND p."deletedAt" IS NULL
@@ -524,7 +528,7 @@ func (s *Service) fetchPostsForCommunities(ctx context.Context, commIDs []string
 	}
 	return s.scanPosts(ctx, `
 		SELECT p."id", p."authorId", u."displayName", u."avatarUrl", p."universityId", p."communityId",
-		       p."content", p."visibility", p."likeCount", p."commentCount", p."deletedAt", p."createdAt", p."updatedAt"
+		       p."eventId", p."content", p."visibility", p."likeCount", p."commentCount", p."deletedAt", p."createdAt", p."updatedAt"
 		FROM "Post" p
 		JOIN "User" u ON u."id" = p."authorId"
 		WHERE p."communityId" = ANY($1) AND p."deletedAt" IS NULL
@@ -535,7 +539,7 @@ func (s *Service) fetchPostsForCommunities(ctx context.Context, commIDs []string
 func (s *Service) fetchPublicPosts(ctx context.Context, limit int) ([]rawPost, error) {
 	return s.scanPosts(ctx, `
 		SELECT p."id", p."authorId", u."displayName", u."avatarUrl", p."universityId", p."communityId",
-		       p."content", p."visibility", p."likeCount", p."commentCount", p."deletedAt", p."createdAt", p."updatedAt"
+		       p."eventId", p."content", p."visibility", p."likeCount", p."commentCount", p."deletedAt", p."createdAt", p."updatedAt"
 		FROM "Post" p
 		JOIN "User" u ON u."id" = p."authorId"
 		WHERE p."visibility" = 'PUBLIC' AND p."deletedAt" IS NULL
@@ -555,7 +559,7 @@ func (s *Service) scanPosts(ctx context.Context, sql string, args ...any) ([]raw
 		var p rawPost
 		if err := rows.Scan(
 			&p.ID, &p.AuthorID, &p.AuthorName, &p.AuthorAvatar, &p.UniversityID, &p.CommunityID,
-			&p.Content, &p.Visibility, &p.LikeCount, &p.CommentCount, &p.DeletedAt, &p.CreatedAt, &p.UpdatedAt,
+			&p.EventID, &p.Content, &p.Visibility, &p.LikeCount, &p.CommentCount, &p.DeletedAt, &p.CreatedAt, &p.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan post: %w", err)
 		}
