@@ -31,12 +31,21 @@ type ReportView struct {
 }
 
 type Service struct {
-	db  *database.DB
-	now func() time.Time
+	db           *database.DB
+	now          func() time.Time
+	disconnector UserSocketDisconnector
 }
 
-func NewService(db *database.DB) *Service {
-	return &Service{db: db, now: time.Now}
+type UserSocketDisconnector interface {
+	DisconnectUser(ctx context.Context, userID string) error
+}
+
+func NewService(db *database.DB, disconnectors ...UserSocketDisconnector) *Service {
+	var disconnector UserSocketDisconnector
+	if len(disconnectors) > 0 {
+		disconnector = disconnectors[0]
+	}
+	return &Service{db: db, now: time.Now, disconnector: disconnector}
 }
 
 func (s *Service) SetClock(now func() time.Time) {
@@ -153,7 +162,7 @@ func (s *Service) ResolveReport(ctx context.Context, moderatorID, reportID, stat
 
 func (s *Service) SuspendUser(ctx context.Context, moderatorID, targetUserID, reason string) error {
 	now := s.now()
-	return s.db.InTx(ctx, func(tx pgx.Tx) error {
+	if err := s.db.InTx(ctx, func(tx pgx.Tx) error {
 		var exists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM "User" WHERE "id" = $1)`, targetUserID).Scan(&exists); err != nil {
 			return fmt.Errorf("verify suspension target: %w", err)
@@ -175,7 +184,15 @@ func (s *Service) SuspendUser(ctx context.Context, moderatorID, targetUserID, re
 		}
 		return insertAuditTx(ctx, tx, moderatorID, "USER_SUSPENDED", "USER", targetUserID,
 			map[string]any{"reason": reason}, now)
-	})
+	}); err != nil {
+		return err
+	}
+	if s.disconnector != nil {
+		if err := s.disconnector.DisconnectUser(ctx, targetUserID); err != nil {
+			return fmt.Errorf("user suspended but realtime disconnect failed: %w", err)
+		}
+	}
+	return nil
 }
 
 func insertAuditTx(ctx context.Context, tx pgx.Tx, actorID, action, targetType, targetID string, metadata map[string]any, now time.Time) error {

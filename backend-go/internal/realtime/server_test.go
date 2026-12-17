@@ -4,12 +4,16 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"campus-hive/backend-go/internal/auth"
 	"campus-hive/backend-go/internal/config"
+	"campus-hive/backend-go/internal/database"
 	"campus-hive/backend-go/internal/logging"
+	"campus-hive/backend-go/internal/moderation"
 	"campus-hive/backend-go/internal/testutil"
 
 	"github.com/google/uuid"
@@ -72,6 +76,122 @@ func TestAuthHandler_VerifyConnection_RejectsSuspendedUser(t *testing.T) {
 	mockConn := &mockConn{ctx: map[string]any{"token": token}, namespace: "/"}
 	if _, err := handler.VerifyConnection(mockConn, nil); err == nil {
 		t.Fatal("suspended user Socket.IO connection remained valid")
+	}
+}
+
+func TestSuspensionDisconnectsSocketsAcrossInstancesAndRejectsReconnect(t *testing.T) {
+	testutil.SkipIfNoDatabase(t)
+	testutil.ResetDatabase(t)
+	db := testutil.OpenDB(t)
+	defer db.Close()
+
+	userID := seedRealtimeUser(t, db, "STUDENT")
+	moderatorID := seedRealtimeUser(t, db, "MODERATOR")
+	cfg := testutil.TestConfig(t)
+	tokenService := auth.NewTokenService(cfg.JWT)
+	token, err := tokenService.SignAccessToken(userID, "STUDENT")
+	if err != nil {
+		t.Fatalf("issue access token: %v", err)
+	}
+
+	bus := &memoryDisconnectBus{}
+	instanceA := NewServerWithDisconnectBus(cfg, tokenService, testutil.TestLogger(t), db, bus)
+	instanceB := NewServerWithDisconnectBus(cfg, tokenService, testutil.TestLogger(t), db, bus)
+	connA := &mockConn{id: "socket-a", ctx: ContextWithUserID(userID), closed: make(chan struct{})}
+	connB := &mockConn{id: "socket-b", ctx: ContextWithUserID(userID), closed: make(chan struct{})}
+	instanceA.registerConnection(userID, connA)
+	instanceB.registerConnection(userID, connB)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go instanceA.listenForUserDisconnects(ctx)
+	go instanceB.listenForUserDisconnects(ctx)
+	waitForSubscribers(t, bus, 2)
+
+	var delivered atomic.Int32
+	instanceA.SetEmitFunc(func(string, any) { delivered.Add(1) })
+	instanceB.SetEmitFunc(func(string, any) { delivered.Add(1) })
+
+	service := moderation.NewService(db, instanceA)
+	if err := service.SuspendUser(ctx, moderatorID, userID, "Test suspension"); err != nil {
+		t.Fatalf("SuspendUser: %v", err)
+	}
+	awaitClosed(t, connA.closed)
+	awaitClosed(t, connB.closed)
+
+	if _, err := instanceB.auth.VerifyConnection(&mockConn{ctx: map[string]any{"token": token}}, nil); err == nil {
+		t.Fatal("suspended user reconnected with a previously issued token")
+	}
+	instanceA.EmitToUser(userID, map[string]string{"event": "notification"})
+	instanceA.EmitMessageCreated([]string{userID}, map[string]string{"event": "message"})
+	instanceB.EmitMessageUpdated([]string{userID}, map[string]string{"event": "message"})
+	instanceB.EmitMessageDeleted([]string{userID}, map[string]string{"event": "message"})
+	if got := delivered.Load(); got != 0 {
+		t.Fatalf("delivered %d events to suspended user, want none", got)
+	}
+}
+
+func seedRealtimeUser(t *testing.T, db *database.DB, role string) string {
+	t.Helper()
+	id := uuid.NewString()
+	now := time.Now().UTC()
+	if _, err := db.Pool.Exec(context.Background(), `
+		INSERT INTO "User" ("id","email","passwordHash","role","verificationStatus","createdAt","updatedAt")
+		VALUES ($1,$2,'hash',$3,'UNVERIFIED',$4,$4)`,
+		id, id+"@test.local", role, now); err != nil {
+		t.Fatalf("seed realtime user: %v", err)
+	}
+	return id
+}
+
+type memoryDisconnectBus struct {
+	mu          sync.Mutex
+	subscribers []chan string
+}
+
+func (b *memoryDisconnectBus) PublishUserDisconnect(ctx context.Context, userID string) error {
+	b.mu.Lock()
+	subscribers := append([]chan string(nil), b.subscribers...)
+	b.mu.Unlock()
+	for _, subscriber := range subscribers {
+		select {
+		case subscriber <- userID:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (b *memoryDisconnectBus) SubscribeUserDisconnects(ctx context.Context) (<-chan string, error) {
+	channel := make(chan string, 1)
+	b.mu.Lock()
+	b.subscribers = append(b.subscribers, channel)
+	b.mu.Unlock()
+	return channel, nil
+}
+
+func waitForSubscribers(t *testing.T, bus *memoryDisconnectBus, want int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		bus.mu.Lock()
+		count := len(bus.subscribers)
+		bus.mu.Unlock()
+		if count == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("disconnect subscribers did not reach %d", want)
+}
+
+func awaitClosed(t *testing.T, closed <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("socket was not disconnected")
 	}
 }
 
@@ -290,6 +410,9 @@ func TestConstants(t *testing.T) {
 type mockConn struct {
 	ctx       any
 	namespace string
+	id        string
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 func (m *mockConn) Context() any {
@@ -297,6 +420,9 @@ func (m *mockConn) Context() any {
 }
 
 func (m *mockConn) ID() string {
+	if m.id != "" {
+		return m.id
+	}
 	return "mock-conn-id"
 }
 
@@ -323,5 +449,8 @@ func (m *mockConn) Emit(event string, args ...any) error {
 }
 
 func (m *mockConn) Close() error {
+	if m.closed != nil {
+		m.closeOnce.Do(func() { close(m.closed) })
+	}
 	return nil
 }

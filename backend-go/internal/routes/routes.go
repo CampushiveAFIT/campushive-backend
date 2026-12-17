@@ -40,7 +40,11 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	eventsHandler := events.NewHandler(deps.DB)
 	feedHandler := feed.NewHandler(deps.DB)
 	searchHandler := search.NewHandler(deps.DB)
-	moderationHandler := moderation.NewHandler(moderation.NewService(deps.DB))
+	var userSocketDisconnector moderation.UserSocketDisconnector
+	if candidate, ok := deps.Realtime.(moderation.UserSocketDisconnector); ok {
+		userSocketDisconnector = candidate
+	}
+	moderationHandler := moderation.NewHandler(moderation.NewService(deps.DB, userSocketDisconnector))
 
 	// Every controller below is guarded by JwtAccessGuard in the legacy
 	// reference, so each shared prefix is mounted once with its guard.

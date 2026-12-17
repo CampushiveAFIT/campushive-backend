@@ -70,7 +70,9 @@ func run() error {
 	tokenService := auth.NewTokenService(cfg.JWT)
 
 	// Create realtime (Socket.IO) server
-	realtimeServer := realtime.NewServer(cfg, tokenService, logger, db)
+	realtimeServer := realtime.NewServerWithDisconnectBus(
+		cfg, tokenService, logger, db, realtime.NewRedisDisconnectBus(redisClient.Redis()),
+	)
 
 	// Create outbox processor
 	outboxProcessor := outbox.NewProcessor(db, realtimeServer, logger)
@@ -87,6 +89,9 @@ func run() error {
 
 	// Start realtime server background goroutine
 	go realtimeServer.Start(rootCtx)
+	if err := realtimeServer.WaitReady(rootCtx); err != nil {
+		return fmt.Errorf("start realtime disconnect subscriber: %w", err)
+	}
 
 	// Start outbox processor background goroutine
 	pollInterval := time.Duration(cfg.OutboxPollInterval) * time.Millisecond

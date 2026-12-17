@@ -2,9 +2,13 @@ package realtime
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"campus-hive/backend-go/internal/auth"
 	"campus-hive/backend-go/internal/config"
@@ -15,21 +19,44 @@ import (
 
 // Server wraps the gsocketio server with notification-specific functionality.
 type Server struct {
-	sio         *sio.Server
-	auth        *AuthHandler
-	logger      *slog.Logger
-	emitFunc    func(userID string, payload any)
-	corsOrigins []string
+	sio           *sio.Server
+	auth          *AuthHandler
+	logger        *slog.Logger
+	db            *database.DB
+	disconnects   DisconnectBus
+	connectionsMu sync.Mutex
+	connections   map[string]map[string]sio.Conn
+	ready         chan struct{}
+	readyOnce     sync.Once
+	emitFunc      func(userID string, payload any)
+	corsOrigins   []string
 }
 
 // NewServer creates a new realtime server.
 func NewServer(cfg config.Config, tokenService *auth.TokenService, logger *slog.Logger, databases ...*database.DB) *Server {
-	authHandler := NewAuthHandler(tokenService, cfg, logger, databases...)
+	var db *database.DB
+	if len(databases) > 0 {
+		db = databases[0]
+	}
+	return NewServerWithDisconnectBus(cfg, tokenService, logger, db, nil)
+}
+
+func NewServerWithDisconnectBus(cfg config.Config, tokenService *auth.TokenService, logger *slog.Logger, db *database.DB, disconnects DisconnectBus) *Server {
+	var authHandler *AuthHandler
+	if db != nil {
+		authHandler = NewAuthHandler(tokenService, cfg, logger, db)
+	} else {
+		authHandler = NewAuthHandler(tokenService, cfg, logger)
+	}
 
 	srv := &Server{
 		sio:         sio.New(nil),
 		auth:        authHandler,
 		logger:      logger,
+		db:          db,
+		disconnects: disconnects,
+		connections: make(map[string]map[string]sio.Conn),
+		ready:       make(chan struct{}),
 		corsOrigins: normalizeOrigins(cfg.CORSOrigins),
 	}
 
@@ -59,10 +86,16 @@ func (s *Server) setupHandlers() {
 
 		// Store userID in connection context for later use
 		c.SetContext(ContextWithUserID(userID))
+		s.registerConnection(userID, c)
 
 		// Join user's room
 		room := UserRoom(userID)
 		c.Join(room)
+		if _, err := s.auth.VerifyConnection(c, nil); err != nil {
+			s.removeConnection(c)
+			c.Leave(room)
+			return err
+		}
 
 		s.logger.Debug("socket connected", "userId", userID, "socketId", c.ID(), "room", room)
 		return nil
@@ -70,6 +103,7 @@ func (s *Server) setupHandlers() {
 
 	// OnDisconnect: log disconnect
 	s.sio.OnDisconnect(DefaultNamespace, func(c sio.Conn, reason string) {
+		s.removeConnection(c)
 		if userID, ok := UserIDFromContext(c.Context()); ok {
 			s.logger.Debug("socket disconnected", "userId", userID, "socketId", c.ID(), "reason", reason)
 		} else {
@@ -122,6 +156,9 @@ func (s *Server) SetEmitFunc(fn func(userID string, payload any)) {
 // EmitToUser emits a notification to a specific user's room.
 // Best-effort delivery: logs warning on failure, doesn't fail the caller.
 func (s *Server) EmitToUser(userID string, payload any) {
+	if !s.canDeliverToUser(userID) {
+		return
+	}
 	if s.emitFunc != nil {
 		s.emitFunc(userID, payload)
 		return
@@ -163,6 +200,9 @@ func (s *Server) EmitMessageDeleted(userIDs []string, payload any) {
 }
 
 func (s *Server) emitToUserRoom(userID, event string, payload any) {
+	if !s.canDeliverToUser(userID) {
+		return
+	}
 	if s.emitFunc != nil {
 		s.emitFunc(userID, payload)
 		return
@@ -180,9 +220,135 @@ func (s *Server) emitToUserRoom(userID, event string, payload any) {
 
 // Start starts the gsocketio server background goroutine.
 func (s *Server) Start(ctx context.Context) {
+	if s.disconnects != nil {
+		go s.listenForUserDisconnects(ctx)
+	}
 	go s.sio.Serve()
 	<-ctx.Done()
 	s.sio.Close()
+}
+
+func (s *Server) registerConnection(userID string, conn sio.Conn) {
+	s.connectionsMu.Lock()
+	defer s.connectionsMu.Unlock()
+	if s.connections[userID] == nil {
+		s.connections[userID] = make(map[string]sio.Conn)
+	}
+	s.connections[userID][conn.ID()] = conn
+}
+
+func (s *Server) removeConnection(conn sio.Conn) {
+	userID, ok := UserIDFromContext(conn.Context())
+	if !ok {
+		return
+	}
+	s.connectionsMu.Lock()
+	defer s.connectionsMu.Unlock()
+	delete(s.connections[userID], conn.ID())
+	if len(s.connections[userID]) == 0 {
+		delete(s.connections, userID)
+	}
+}
+
+func (s *Server) disconnectLocalUser(userID string) {
+	s.connectionsMu.Lock()
+	connections := s.connections[userID]
+	delete(s.connections, userID)
+	s.connectionsMu.Unlock()
+
+	for _, conn := range connections {
+		if err := conn.Close(); err != nil {
+			s.logger.Warn("disconnect user socket failed", "userId", userID, "socketId", conn.ID(), "error", err.Error())
+		}
+	}
+}
+
+func (s *Server) listenForUserDisconnects(ctx context.Context) {
+	delay := realtimeRetryDelay
+	for ctx.Err() == nil {
+		messages, err := s.disconnects.SubscribeUserDisconnects(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			s.logger.Error("realtime disconnect subscription failed", "error", err.Error())
+			if !waitForRetry(ctx, delay) {
+				return
+			}
+			continue
+		}
+		delay = realtimeRetryDelay
+		s.readyOnce.Do(func() { close(s.ready) })
+		for {
+			select {
+			case userID, ok := <-messages:
+				if !ok {
+					goto subscriptionEnded
+				}
+				s.disconnectLocalUser(userID)
+			case <-ctx.Done():
+				return
+			}
+		}
+	subscriptionEnded:
+		if ctx.Err() != nil {
+			return
+		}
+		s.logger.Warn("realtime disconnect subscription ended")
+		if !waitForRetry(ctx, delay) {
+			return
+		}
+	}
+}
+
+func (s *Server) WaitReady(ctx context.Context) error {
+	if s.disconnects == nil {
+		return nil
+	}
+	select {
+	case <-s.ready:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("wait for realtime disconnect subscription: %w", ctx.Err())
+	}
+}
+
+const realtimeRetryDelay = 250 * time.Millisecond
+
+func waitForRetry(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (s *Server) DisconnectUser(ctx context.Context, userID string) error {
+	if userID == "" {
+		return errors.New("user id is required for realtime disconnect")
+	}
+	s.disconnectLocalUser(userID)
+	if s.disconnects == nil {
+		return errors.New("realtime disconnect bus is unavailable")
+	}
+	return s.disconnects.PublishUserDisconnect(ctx, userID)
+}
+
+func (s *Server) canDeliverToUser(userID string) bool {
+	if s.db == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var active bool
+	if err := s.db.Pool.QueryRow(ctx, `SELECT "isActive" FROM "User" WHERE "id" = $1`, userID).Scan(&active); err != nil {
+		s.logger.Warn("realtime delivery denied: account status unavailable", "userId", userID, "error", err.Error())
+		return false
+	}
+	return active
 }
 
 // GetSocketIOServer returns the underlying gsocketio server for advanced usage.
