@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"time"
 
@@ -39,6 +40,12 @@ type Processor struct {
 	handlers map[string]EventHandler
 }
 
+const (
+	claimLease    = time.Minute
+	maxAttempts   = 10
+	maxRetryDelay = 15 * time.Minute
+)
+
 // EventHandler handles a specific domain event type.
 type EventHandler func(ctx context.Context, event DomainEventRow) error
 
@@ -69,43 +76,12 @@ func (p *Processor) RegisterHandler(eventType string, handler EventHandler) {
 
 // ProcessBatch processes a batch of pending domain events.
 func (p *Processor) ProcessBatch(ctx context.Context, batchSize int) (int, error) {
-	// Fetch pending events that are available for processing.
-	rows, err := p.db.Pool.Query(ctx, `
-		SELECT "id", "type", "aggregateType", "aggregateId", "actorId", "payload",
-		       "status", "attempts", "availableAt", "lastError", "createdAt", "processedAt"
-		FROM "DomainEvent"
-		WHERE "status" = 'PENDING' AND "availableAt" <= $1
-		ORDER BY "availableAt" ASC, "createdAt" ASC
-		LIMIT $2
-		FOR UPDATE SKIP LOCKED`,
-		p.now(), batchSize,
-	)
+	if batchSize <= 0 {
+		return 0, nil
+	}
+	events, err := p.claimBatch(ctx, batchSize)
 	if err != nil {
 		return 0, err
-	}
-	defer rows.Close()
-
-	var events []DomainEventRow
-	for rows.Next() {
-		var e DomainEventRow
-		var actorID *string
-		var lastError *string
-		var processedAt *time.Time
-
-		err := rows.Scan(
-			&e.ID, &e.Type, &e.AggregateType, &e.AggregateID, &actorID, &e.Payload,
-			&e.Status, &e.Attempts, &e.AvailableAt, &lastError, &e.CreatedAt, &processedAt,
-		)
-		if err != nil {
-			return len(events), err
-		}
-		e.ActorID = actorID
-		e.LastError = lastError
-		e.ProcessedAt = processedAt
-		events = append(events, e)
-	}
-	if err := rows.Err(); err != nil {
-		return len(events), err
 	}
 
 	if len(events) == 0 {
@@ -113,18 +89,60 @@ func (p *Processor) ProcessBatch(ctx context.Context, batchSize int) (int, error
 	}
 
 	processed := 0
+	var batchErr error
 	for _, e := range events {
 		if err := p.processEvent(ctx, e); err != nil {
 			p.logger.Error("failed to process domain event", "eventId", e.ID, "type", e.Type, "error", err)
-			// Mark as failed, increment attempts
-			p.markFailed(ctx, e.ID, err.Error())
+			if markErr := p.markFailed(ctx, e, err.Error()); markErr != nil {
+				batchErr = errors.Join(batchErr, markErr)
+			}
 		} else {
-			p.markDone(ctx, e.ID)
-			processed++
+			if err := p.markDone(ctx, e.ID); err != nil {
+				batchErr = errors.Join(batchErr, err)
+			} else {
+				processed++
+			}
 		}
 	}
 
-	return processed, nil
+	return processed, batchErr
+}
+
+// claimBatch atomically leases due events. Expired PROCESSING leases are
+// eligible again, so a worker crash cannot strand events indefinitely.
+func (p *Processor) claimBatch(ctx context.Context, batchSize int) ([]DomainEventRow, error) {
+	var events []DomainEventRow
+	err := p.db.InTx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			WITH picked AS (
+				SELECT "id" FROM "DomainEvent"
+				WHERE "status" IN ('PENDING', 'PROCESSING') AND "availableAt" <= $1
+				ORDER BY "availableAt" ASC, "createdAt" ASC
+				LIMIT $2
+				FOR UPDATE SKIP LOCKED
+			)
+			UPDATE "DomainEvent" e
+			SET "status" = 'PROCESSING', "availableAt" = $3
+			FROM picked
+			WHERE e."id" = picked."id"
+			RETURNING e."id", e."type", e."aggregateType", e."aggregateId", e."actorId", e."payload",
+			          e."status", e."attempts", e."availableAt", e."lastError", e."createdAt", e."processedAt"`,
+			p.now(), batchSize, p.now().Add(claimLease))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var e DomainEventRow
+			if err := rows.Scan(&e.ID, &e.Type, &e.AggregateType, &e.AggregateID, &e.ActorID, &e.Payload,
+				&e.Status, &e.Attempts, &e.AvailableAt, &e.LastError, &e.CreatedAt, &e.ProcessedAt); err != nil {
+				return err
+			}
+			events = append(events, e)
+		}
+		return rows.Err()
+	})
+	return events, err
 }
 
 // processEvent processes a single domain event.
@@ -149,14 +167,29 @@ func (p *Processor) markDone(ctx context.Context, eventID string) error {
 }
 
 // markFailed marks an event as failed and increments attempts.
-func (p *Processor) markFailed(ctx context.Context, eventID, errorMsg string) error {
+func (p *Processor) markFailed(ctx context.Context, event DomainEventRow, errorMsg string) error {
+	attempt := event.Attempts + 1
+	status := "PENDING"
+	availableAt := p.now().Add(retryDelay(attempt))
+	if attempt >= maxAttempts {
+		status = "FAILED"
+		availableAt = p.now()
+	}
 	_, err := p.db.Pool.Exec(ctx, `
 		UPDATE "DomainEvent"
-		SET "status" = 'FAILED', "attempts" = "attempts" + 1, "lastError" = $2
-		WHERE "id" = $1`,
-		eventID, errorMsg,
-	)
+		SET "status" = $2::"DomainEventStatus", "attempts" = $3, "lastError" = $4, "availableAt" = $5
+		WHERE "id" = $1`, event.ID, status, attempt, errorMsg, availableAt)
 	return err
+}
+
+func retryDelay(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	if attempt >= 11 {
+		return maxRetryDelay
+	}
+	return time.Second << (attempt - 1)
 }
 
 // Run starts the outbox processor loop.
@@ -257,10 +290,10 @@ func (p *Processor) handleMessageDeleted(ctx context.Context, event DomainEventR
 	// For deleted messages, we still emit the event with the message ID
 	// The client can use the message ID to remove it from UI
 	msg := map[string]any{
-		"id":              payload.MessageID,
-		"conversationId":  payload.ConversationID,
-		"isDeleted":       true,
-		"deletedAt":       p.now(),
+		"id":             payload.MessageID,
+		"conversationId": payload.ConversationID,
+		"isDeleted":      true,
+		"deletedAt":      p.now(),
 	}
 
 	members, err := p.fetchConversationMembers(ctx, payload.ConversationID)
@@ -344,15 +377,15 @@ func messageToMap(m messageRow) map[string]any {
 		body = &b
 	}
 	return map[string]any{
-		"id":               m.ID,
-		"conversationId":   m.ConversationID,
-		"senderId":         m.SenderID,
-		"clientMessageId":  m.ClientMessageID,
-		"body":             body,
-		"deletedAt":        m.DeletedAt,
-		"isDeleted":        deleted,
-		"createdAt":        m.CreatedAt,
-		"updatedAt":        m.UpdatedAt,
+		"id":              m.ID,
+		"conversationId":  m.ConversationID,
+		"senderId":        m.SenderID,
+		"clientMessageId": m.ClientMessageID,
+		"body":            body,
+		"deletedAt":       m.DeletedAt,
+		"isDeleted":       deleted,
+		"createdAt":       m.CreatedAt,
+		"updatedAt":       m.UpdatedAt,
 	}
 }
 
