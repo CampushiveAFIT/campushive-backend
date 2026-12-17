@@ -255,6 +255,13 @@ func TestCreatePost_DefaultsVisibilityAndTrimsContent(t *testing.T) {
 	if data["event"] != nil {
 		t.Errorf("event = %v, want nil", data["event"])
 	}
+	var eventType, aggregateID string
+	if err := h.db.Pool.QueryRow(context.Background(), `SELECT "type","aggregateId" FROM "DomainEvent" WHERE "type"='post.created' AND "aggregateId"=$1`, data["id"]).Scan(&eventType, &aggregateID); err != nil {
+		t.Fatalf("post.created outbox event: %v", err)
+	}
+	if aggregateID != data["id"] {
+		t.Errorf("post.created aggregateId = %s, want %v", aggregateID, data["id"])
+	}
 }
 
 func TestCreatePost_EmptyContent(t *testing.T) {
@@ -943,6 +950,13 @@ func TestMentions_ResolveAndAmbiguousSkipped(t *testing.T) {
 	}
 	if _, ok := m0["userId"]; !ok {
 		t.Error("mention missing userId")
+	}
+	var mentionEvents int
+	if err := h.db.Pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM "DomainEvent" WHERE "type"='user.mentioned' AND "aggregateId"=$1 AND "payload"->>'userId'=$2`, data["id"], m0["userId"]).Scan(&mentionEvents); err != nil {
+		t.Fatal(err)
+	}
+	if mentionEvents != 1 {
+		t.Errorf("user.mentioned events = %d, want one for resolved mention", mentionEvents)
 	}
 
 	// Two users with the same displayName in the same university → ambiguous, skipped.

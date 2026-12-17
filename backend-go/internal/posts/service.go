@@ -2,6 +2,7 @@ package posts
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,6 +15,38 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
+
+func postMentionIDs(ctx context.Context, tx pgx.Tx, postID string) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT "userId" FROM "PostMention" WHERE "postId" = $1 ORDER BY "userId"`, postID)
+	if err != nil {
+		return nil, fmt.Errorf("load post mentions: %w", err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan post mention: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func insertPostDomainEvent(ctx context.Context, tx pgx.Tx, eventType, postID, actorID string, payload any, now time.Time) error {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("marshal %s event payload: %w", eventType, err)
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO "DomainEvent" ("id","type","aggregateType","aggregateId","actorId","payload","status","attempts","availableAt","createdAt","updatedAt")
+		VALUES ($1,$2,'Post',$3,$4,$5::jsonb,'PENDING',0,$6,$6,$6)`,
+		uuid.NewString(), eventType, postID, actorID, data, now)
+	if err != nil {
+		return fmt.Errorf("insert %s domain event: %w", eventType, err)
+	}
+	return nil
+}
 
 type Service struct {
 	db  *database.DB
@@ -203,7 +236,23 @@ func (s *Service) Create(ctx context.Context, authorID string, req CreatePostReq
 		if err := s.syncPostTags(ctx, tx, postID, membership.UniversityID, req.Content); err != nil {
 			return err
 		}
-		return s.syncPostMedia(ctx, tx, postID, req.Media)
+		if err := s.syncPostMedia(ctx, tx, postID, req.Media); err != nil {
+			return err
+		}
+		if err := insertPostDomainEvent(ctx, tx, "post.created", postID, authorID, map[string]string{"postId": postID}, now); err != nil {
+			return err
+		}
+		mentions, err := postMentionIDs(ctx, tx, postID)
+		if err != nil {
+			return err
+		}
+		for _, userID := range mentions {
+			payload := map[string]string{"postId": postID, "userId": userID}
+			if err := insertPostDomainEvent(ctx, tx, "user.mentioned", postID, authorID, payload, now); err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		return PostView{}, err
 	}
@@ -349,8 +398,29 @@ func (s *Service) Update(ctx context.Context, viewerID, postID string, req Updat
 			return fmt.Errorf("update post: %w", err)
 		}
 		if req.Content != nil {
+			oldMentions, err := postMentionIDs(ctx, tx, postID)
+			if err != nil {
+				return err
+			}
 			if err := s.syncPostTags(ctx, tx, postID, p.UniversityID, *req.Content); err != nil {
 				return err
+			}
+			old := make(map[string]struct{}, len(oldMentions))
+			for _, userID := range oldMentions {
+				old[userID] = struct{}{}
+			}
+			newMentions, err := postMentionIDs(ctx, tx, postID)
+			if err != nil {
+				return err
+			}
+			for _, userID := range newMentions {
+				if _, existed := old[userID]; existed {
+					continue
+				}
+				payload := map[string]string{"postId": postID, "userId": userID}
+				if err := insertPostDomainEvent(ctx, tx, "user.mentioned", postID, viewerID, payload, s.now()); err != nil {
+					return err
+				}
 			}
 		}
 		if req.Media != nil {
