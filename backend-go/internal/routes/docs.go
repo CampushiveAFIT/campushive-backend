@@ -274,6 +274,18 @@ func documentUniversityPaths(document *openapi.Document) {
 		Summary: "Unlike a post (idempotent)", Tags: []string{"posts"}, Security: bearer,
 		Responses: map[string]any{"200": jsonResponse("{liked: false, likeCount}.")},
 	})
+	document.AddPath("/posts/{id}/bookmark", "post", openapi.Operation{
+		Summary: "Bookmark a post (idempotent)", Tags: []string{"posts"}, Security: bearer,
+		Responses: map[string]any{"200": jsonResponse("{bookmarked: true}."), "404": jsonResponse("Not found/invisible.")},
+	})
+	document.AddPath("/posts/{id}/bookmark", "delete", openapi.Operation{
+		Summary: "Remove a bookmark (idempotent)", Tags: []string{"posts"}, Security: bearer,
+		Responses: map[string]any{"200": jsonResponse("{bookmarked: false}.")},
+	})
+	document.AddPath("/users/me/bookmarks", "get", openapi.Operation{
+		Summary: "List the viewer's bookmarked posts (newest bookmark first)", Tags: []string{"posts"}, Security: bearer,
+		Responses: map[string]any{"200": jsonResponse("Paginated posts with bookmarkedByMe=true."), "401": jsonResponse("Unauthorized.")},
+	})
 	document.AddPath("/posts/{id}/comments", "post", openapi.Operation{
 		Summary: "Comment on a post", Tags: []string{"posts"}, Security: bearer,
 		RequestBody: jsonBody("CreateCommentRequest"),

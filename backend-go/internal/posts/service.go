@@ -206,7 +206,7 @@ func (s *Service) Create(ctx context.Context, authorID string, req CreatePostReq
 	if err != nil {
 		return PostView{}, err
 	}
-	return toPostView(created, false, vctx), nil
+	return toPostView(created, false, false, vctx), nil
 }
 
 // eventRefRow is the slice of an Event row needed to validate a reference.
@@ -276,7 +276,11 @@ func (s *Service) Detail(ctx context.Context, viewerID, postID string) (PostView
 	if err != nil {
 		return PostView{}, err
 	}
-	return toPostView(p, liked, vctx), nil
+	bookmarked, err := s.bookmarkedBy(ctx, viewerID, postID)
+	if err != nil {
+		return PostView{}, err
+	}
+	return toPostView(p, liked, bookmarked, vctx), nil
 }
 
 // ------------------------------------------------------------------ Update
@@ -308,7 +312,11 @@ func (s *Service) Update(ctx context.Context, viewerID, postID string, req Updat
 		if err != nil {
 			return PostView{}, err
 		}
-		return toPostView(p, liked, vctx), nil
+		bookmarked, err := s.bookmarkedBy(ctx, viewerID, postID)
+		if err != nil {
+			return PostView{}, err
+		}
+		return toPostView(p, liked, bookmarked, vctx), nil
 	}
 	args = append(args, s.now())
 	sets = append(sets, fmt.Sprintf(`"updatedAt" = $%d`, len(args)))
@@ -324,7 +332,11 @@ func (s *Service) Update(ctx context.Context, viewerID, postID string, req Updat
 	if err != nil {
 		return PostView{}, err
 	}
-	return toPostView(updated, liked, vctx), nil
+	bookmarked, err := s.bookmarkedBy(ctx, viewerID, postID)
+	if err != nil {
+		return PostView{}, err
+	}
+	return toPostView(updated, liked, bookmarked, vctx), nil
 }
 
 // ------------------------------------------------------------------ Remove
@@ -468,10 +480,14 @@ func (s *Service) pagedPosts(ctx context.Context, viewerID string, vctx ViewerCo
 	if err != nil {
 		return httpx.PageResult[PostView]{}, err
 	}
+	bookmarked, err := s.bookmarkedByPage(ctx, viewerID, paged.Items)
+	if err != nil {
+		return httpx.PageResult[PostView]{}, err
+	}
 
 	items := make([]PostView, 0, len(paged.Items))
 	for _, p := range paged.Items {
-		items = append(items, toPostView(p, liked[p.ID], vctx))
+		items = append(items, toPostView(p, liked[p.ID], bookmarked[p.ID], vctx))
 	}
 	return httpx.PageResult[PostView]{Items: items, NextCursor: paged.NextCursor}, nil
 }
@@ -517,9 +533,13 @@ func (s *Service) pagedPostsOwn(ctx context.Context, authorID string, vctx Viewe
 	if err != nil {
 		return httpx.PageResult[PostView]{}, err
 	}
+	bookmarked, err := s.bookmarkedByPage(ctx, vctx.UserID, paged.Items)
+	if err != nil {
+		return httpx.PageResult[PostView]{}, err
+	}
 	items := make([]PostView, 0, len(paged.Items))
 	for _, p := range paged.Items {
-		items = append(items, toPostView(p, liked[p.ID], vctx))
+		items = append(items, toPostView(p, liked[p.ID], bookmarked[p.ID], vctx))
 	}
 	return httpx.PageResult[PostView]{Items: items, NextCursor: paged.NextCursor}, nil
 }
@@ -946,39 +966,194 @@ func SearchVisiblePosts(ctx context.Context, db *database.DB, vctx ViewerContext
 		return []PostView{}, nil
 	}
 
-	liked := map[string]bool{}
-	if vctx.UserID != "" {
-		args := make([]any, 0, len(matched)+1)
-		args = append(args, vctx.UserID)
-		in := ""
-		for i, p := range matched {
-			if i > 0 {
-				in += ","
-			}
-			args = append(args, p.ID)
-			in += fmt.Sprintf("$%d", len(args))
-		}
-		lrows, err := db.Pool.Query(ctx,
-			`SELECT "postId" FROM "Like" WHERE "userId" = $1 AND "postId" IN (`+in+`)`, args...)
-		if err != nil {
-			return nil, fmt.Errorf("load likes: %w", err)
-		}
-		defer lrows.Close()
-		for lrows.Next() {
-			var pid string
-			if err := lrows.Scan(&pid); err != nil {
-				return nil, fmt.Errorf("scan like: %w", err)
-			}
-			liked[pid] = true
-		}
-		if err := lrows.Err(); err != nil {
-			return nil, err
-		}
+	liked, err := viewerFlagByPost(ctx, db, vctx.UserID, matched, "Like")
+	if err != nil {
+		return nil, err
+	}
+	bookmarked, err := viewerFlagByPost(ctx, db, vctx.UserID, matched, "Bookmark")
+	if err != nil {
+		return nil, err
 	}
 
 	out := make([]PostView, 0, len(matched))
 	for _, p := range matched {
-		out = append(out, toPostView(p, liked[p.ID], vctx))
+		out = append(out, toPostView(p, liked[p.ID], bookmarked[p.ID], vctx))
 	}
 	return out, nil
+}
+
+// viewerFlagByPost loads which of the given posts the viewer has in tableName
+// ("Like" or "Bookmark"). Returns an empty map when viewerID is empty.
+func viewerFlagByPost(ctx context.Context, db *database.DB, viewerID string, rows []postRow, tableName string) (map[string]bool, error) {
+	flagged := map[string]bool{}
+	if viewerID == "" || len(rows) == 0 {
+		return flagged, nil
+	}
+	switch tableName {
+	case "Like", "Bookmark":
+	default:
+		return nil, fmt.Errorf("unsupported flag table %q", tableName)
+	}
+	args := make([]any, 0, len(rows)+1)
+	args = append(args, viewerID)
+	in := ""
+	for i, p := range rows {
+		if i > 0 {
+			in += ","
+		}
+		args = append(args, p.ID)
+		in += fmt.Sprintf("$%d", len(args))
+	}
+	qrows, err := db.Pool.Query(ctx,
+		`SELECT "postId" FROM "`+tableName+`" WHERE "userId" = $1 AND "postId" IN (`+in+`)`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("load %s: %w", tableName, err)
+	}
+	defer qrows.Close()
+	for qrows.Next() {
+		var pid string
+		if err := qrows.Scan(&pid); err != nil {
+			return nil, fmt.Errorf("scan %s: %w", tableName, err)
+		}
+		flagged[pid] = true
+	}
+	return flagged, qrows.Err()
+}
+
+// ------------------------------------------------------------------ Bookmarks
+
+func (s *Service) bookmarkedBy(ctx context.Context, viewerID, postID string) (bool, error) {
+	var count int
+	err := s.db.Pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM "Bookmark" WHERE "userId" = $1 AND "postId" = $2`,
+		viewerID, postID).Scan(&count)
+	return count > 0, err
+}
+
+func (s *Service) bookmarkedByPage(ctx context.Context, viewerID string, rows []postRow) (map[string]bool, error) {
+	return viewerFlagByPost(ctx, s.db, viewerID, rows, "Bookmark")
+}
+
+// Bookmark is idempotent: bookmarking an already-bookmarked post is a no-op.
+func (s *Service) Bookmark(ctx context.Context, viewerID, postID string) (map[string]any, error) {
+	if _, _, err := s.gate(ctx, viewerID, postID); err != nil {
+		return nil, err
+	}
+	var count int
+	if err := s.db.Pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM "Bookmark" WHERE "userId" = $1 AND "postId" = $2`,
+		viewerID, postID).Scan(&count); err != nil {
+		return nil, fmt.Errorf("check bookmark: %w", err)
+	}
+	if count > 0 {
+		return map[string]any{"bookmarked": true}, nil
+	}
+	bookmarkID := uuid.NewString()
+	if _, err := s.db.Pool.Exec(ctx, `
+		INSERT INTO "Bookmark" ("id","userId","postId","createdAt")
+		VALUES ($1,$2,$3,$4)`,
+		bookmarkID, viewerID, postID, s.now()); err != nil {
+		if database.IsUniqueViolation(err) {
+			return map[string]any{"bookmarked": true}, nil
+		}
+		return nil, fmt.Errorf("insert bookmark: %w", err)
+	}
+	return map[string]any{"bookmarked": true}, nil
+}
+
+// Unbookmark is idempotent: unbookmarking a post that is not bookmarked succeeds.
+func (s *Service) Unbookmark(ctx context.Context, viewerID, postID string) (map[string]any, error) {
+	if _, _, err := s.gate(ctx, viewerID, postID); err != nil {
+		return nil, err
+	}
+	if _, err := s.db.Pool.Exec(ctx,
+		`DELETE FROM "Bookmark" WHERE "userId" = $1 AND "postId" = $2`,
+		viewerID, postID); err != nil {
+		return nil, fmt.Errorf("delete bookmark: %w", err)
+	}
+	return map[string]any{"bookmarked": false}, nil
+}
+
+// ListBookmarks returns the viewer's bookmarked posts, newest bookmark first,
+// applying the same visibility rules as other post lists. The cursor keys are
+// the Bookmark row's createdAt/id (not the post's).
+func (s *Service) ListBookmarks(ctx context.Context, viewerID string, page httpx.Page) (httpx.PageResult[PostView], error) {
+	vctx, err := LoadViewerContext(ctx, s.db, viewerID)
+	if err != nil {
+		return httpx.PageResult[PostView]{}, err
+	}
+
+	args := []any{viewerID}
+	cursorWhere := ""
+	if page.Cursor != nil {
+		args = append(args, page.Cursor.CreatedAt, page.Cursor.ID)
+		cursorWhere = ` AND (b."createdAt" < $2 OR (b."createdAt" = $2 AND b."id" < $3))`
+	}
+	args = append(args, page.Limit+1)
+
+	query := `SELECT ` + postColumns + `,
+			b."createdAt", b."id"
+		` + postJoins + `
+		JOIN "Bookmark" b ON b."postId" = p."id" AND b."userId" = $1
+		WHERE p."deletedAt" IS NULL` + cursorWhere + `
+		ORDER BY b."createdAt" DESC, b."id" DESC LIMIT ` + fmt.Sprint(len(args))
+
+	rows, err := s.db.Pool.Query(ctx, query, args...)
+	if err != nil {
+		return httpx.PageResult[PostView]{}, fmt.Errorf("list bookmarks: %w", err)
+	}
+	defer rows.Close()
+
+	type bookmarkRow struct {
+		post      postRow
+		createdAt time.Time
+		id        string
+	}
+	var brows []bookmarkRow
+	for rows.Next() {
+		var br bookmarkRow
+		err := rows.Scan(
+			&br.post.ID, &br.post.AuthorID, &br.post.UniversityID, &br.post.CommunityID, &br.post.Content,
+			&br.post.Visibility, &br.post.LikeCount, &br.post.CommentCount, &br.post.DeletedAt, &br.post.CreatedAt, &br.post.UpdatedAt,
+			&br.post.AuthorDisplayName, &br.post.AuthorAvatarURL,
+			&br.post.EventID, &br.post.EventOrganizerID, &br.post.EventUniversityID, &br.post.EventCommunityID, &br.post.EventTitle,
+			&br.post.EventStartsAt, &br.post.EventEndsAt, &br.post.EventLocation, &br.post.EventStatus, &br.post.EventVisibility,
+			&br.createdAt, &br.id,
+		)
+		if err != nil {
+			return httpx.PageResult[PostView]{}, fmt.Errorf("scan bookmark: %w", err)
+		}
+		brows = append(brows, br)
+	}
+	if err := rows.Err(); err != nil {
+		return httpx.PageResult[PostView]{}, fmt.Errorf("iterate bookmarks: %w", err)
+	}
+
+	more := len(brows) > page.Limit
+	if more {
+		brows = brows[:page.Limit]
+	}
+
+	prows := make([]postRow, 0, len(brows))
+	for _, br := range brows {
+		prows = append(prows, br.post)
+	}
+	liked, err := s.likedByPage(ctx, viewerID, prows)
+	if err != nil {
+		return httpx.PageResult[PostView]{}, err
+	}
+
+	items := make([]PostView, 0, len(prows))
+	for _, p := range prows {
+		// Every item in this list is a bookmark of the viewer.
+		items = append(items, toPostView(p, liked[p.ID], true, vctx))
+	}
+
+	result := httpx.PageResult[PostView]{Items: items}
+	if more && len(brows) > 0 {
+		last := brows[len(brows)-1]
+		enc := httpx.EncodeCursor(last.createdAt, last.id)
+		result.NextCursor = &enc
+	}
+	return result, nil
 }

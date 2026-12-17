@@ -40,8 +40,8 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	feedHandler := feed.NewHandler(deps.DB)
 	searchHandler := search.NewHandler(deps.DB)
 
-// Every controller below is guarded by JwtAccessGuard in the legacy
-// reference, so each shared prefix is mounted once with its guard.
+	// Every controller below is guarded by JwtAccessGuard in the legacy
+	// reference, so each shared prefix is mounted once with its guard.
 	guard := identity.Authenticate(tokens)
 	usersAPI := routex.Authed(api, "/users", guard)
 	universitiesAPI := routex.Authed(api, "/universities", guard)

@@ -28,12 +28,15 @@ func (h *Handler) Register(posts, comments, users, universities, communities chi
 	posts.Delete("/{id}", h.remove)
 	posts.Post("/{id}/like", h.like)
 	posts.Delete("/{id}/like", h.unlike)
+	posts.Post("/{id}/bookmark", h.bookmark)
+	posts.Delete("/{id}/bookmark", h.unbookmark)
 	posts.Post("/{id}/comments", h.createComment)
 	posts.Get("/{id}/comments", h.listComments)
 
 	comments.Patch("/{id}", h.updateComment)
 	comments.Delete("/{id}", h.deleteComment)
 
+	users.Get("/me/bookmarks", h.listBookmarks)
 	users.Get("/{id}/posts", h.listByAuthor)
 	universities.Get("/{slug}/posts", h.listByUniversity)
 	communities.Get("/{id}/posts", h.listByCommunity)
@@ -179,6 +182,49 @@ func (h *Handler) unlike(w http.ResponseWriter, r *http.Request) {
 	}
 	viewerID := identity.PrincipalFromRequest(r).Subject
 	result, err := h.service.Unlike(r.Context(), viewerID, id)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) bookmark(w http.ResponseWriter, r *http.Request) {
+	id, ok := requireUUID(w, r, "id")
+	if !ok {
+		return
+	}
+	viewerID := identity.PrincipalFromRequest(r).Subject
+	result, err := h.service.Bookmark(r.Context(), viewerID, id)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) unbookmark(w http.ResponseWriter, r *http.Request) {
+	id, ok := requireUUID(w, r, "id")
+	if !ok {
+		return
+	}
+	viewerID := identity.PrincipalFromRequest(r).Subject
+	result, err := h.service.Unbookmark(r.Context(), viewerID, id)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) listBookmarks(w http.ResponseWriter, r *http.Request) {
+	page, err := httpx.ParsePage(r)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	viewerID := identity.PrincipalFromRequest(r).Subject
+	result, err := h.service.ListBookmarks(r.Context(), viewerID, page)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

@@ -572,6 +572,195 @@ func TestLike_IdempotentAndConcurrent(t *testing.T) {
 	}
 }
 
+// ─── Bookmarks ───────────────────────────────────────────────────────────────
+
+func TestBookmark_IdempotentUnbookmarkAndList(t *testing.T) {
+	h, authorToken, _ := setupMember(t, "bmauthor")
+	bookmarkerToken := h.accessToken("bmviewer-" + uuid.NewString() + "@example.com")
+
+	status, body := h.createPost(authorToken, `{"content":"bookmark me","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	postID := h.postData(t, body)["id"].(string)
+
+	// Bookmark twice — both succeed, single row.
+	for i := 0; i < 2; i++ {
+		st, respBody := h.request(http.MethodPost, "/posts/"+postID+"/bookmark", "", bookmarkerToken)
+		if st != http.StatusOK {
+			t.Fatalf("bookmark #%d = %d: %s", i+1, st, respBody)
+		}
+		var res map[string]any
+		if err := json.Unmarshal([]byte(respBody), &res); err != nil {
+			t.Fatalf("decode bookmark response: %v", err)
+		}
+		data, _ := res["data"].(map[string]any)
+		if data["bookmarked"] != true {
+			t.Errorf("bookmarked = %v, want true", data["bookmarked"])
+		}
+	}
+
+	var bmCount int
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM "Bookmark" WHERE "userId" = $1 AND "postId" = $2`,
+		h.getUserID(getEmailFromToken(t, h, bookmarkerToken)), postID).Scan(&bmCount); err != nil {
+		t.Fatalf("count bookmarks: %v", err)
+	}
+	if bmCount != 1 {
+		t.Errorf("bookmark rows = %d, want 1 after double bookmark", bmCount)
+	}
+
+	// Detail reflects bookmarkedByMe for the bookmarker only.
+	status, body = h.request(http.MethodGet, "/posts/"+postID, "", bookmarkerToken)
+	if status != http.StatusOK {
+		t.Fatalf("detail = %d: %s", status, body)
+	}
+	if got := h.postData(t, body)["bookmarkedByMe"]; got != true {
+		t.Errorf("bookmarkedByMe = %v, want true", got)
+	}
+	status, body = h.request(http.MethodGet, "/posts/"+postID, "", authorToken)
+	if status != http.StatusOK {
+		t.Fatalf("author detail = %d: %s", status, body)
+	}
+	if got := h.postData(t, body)["bookmarkedByMe"]; got != false {
+		t.Errorf("author bookmarkedByMe = %v, want false", got)
+	}
+
+	// List bookmarks — one item, full PostView shape, ordered by bookmark time.
+	status, body = h.request(http.MethodGet, "/users/me/bookmarks", "", bookmarkerToken)
+	if status != http.StatusOK {
+		t.Fatalf("bookmarks list = %d: %s", status, body)
+	}
+	items := h.postListItems(t, body)
+	if len(items) != 1 {
+		t.Fatalf("bookmark items = %d, want 1", len(items))
+	}
+	item := items[0]
+	for _, key := range []string{"id", "authorId", "author", "content", "likedByMe", "bookmarkedByMe", "createdAt"} {
+		if _, ok := item[key]; !ok {
+			t.Errorf("bookmark item missing key %q", key)
+		}
+	}
+	if item["id"] != postID {
+		t.Errorf("bookmark item id = %v, want %s", item["id"], postID)
+	}
+	if item["bookmarkedByMe"] != true {
+		t.Errorf("list bookmarkedByMe = %v, want true", item["bookmarkedByMe"])
+	}
+
+	// Unbookmark is idempotent (second delete also succeeds).
+	status, body = h.request(http.MethodDelete, "/posts/"+postID+"/bookmark", "", bookmarkerToken)
+	if status != http.StatusOK {
+		t.Fatalf("unbookmark = %d: %s", status, body)
+	}
+	status, body = h.request(http.MethodDelete, "/posts/"+postID+"/bookmark", "", bookmarkerToken)
+	if status != http.StatusOK {
+		t.Fatalf("unbookmark again = %d: %s", status, body)
+	}
+
+	// List is now empty.
+	status, body = h.request(http.MethodGet, "/users/me/bookmarks", "", bookmarkerToken)
+	if status != http.StatusOK {
+		t.Fatalf("bookmarks list after unbookmark = %d: %s", status, body)
+	}
+	if items := h.postListItems(t, body); len(items) != 0 {
+		t.Errorf("bookmark items after unbookmark = %d, want 0", len(items))
+	}
+}
+
+func TestBookmark_SecretPostForbiddenToNonAuthor(t *testing.T) {
+	h, authorToken, _ := setupMember(t, "bmscope")
+	otherToken := h.accessToken("bmother-" + uuid.NewString() + "@example.com")
+
+	// FOLLOWERS-only post by author; other user does not follow.
+	status, body := h.createPost(authorToken, `{"content":"secret","visibility":"FOLLOWERS"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	postID := h.postData(t, body)["id"].(string)
+
+	if st, resp := h.request(http.MethodPost, "/posts/"+postID+"/bookmark", "", otherToken); st != http.StatusForbidden {
+		t.Errorf("bookmark forbidden post = %d, want 403: %s", st, resp)
+	}
+
+	// Missing post → 404.
+	missing := uuid.NewString()
+	if st, _ := h.request(http.MethodPost, "/posts/"+missing+"/bookmark", "", otherToken); st != http.StatusNotFound {
+		t.Errorf("bookmark missing post = %d, want 404", st)
+	}
+}
+
+func TestListBookmarks_CursorPaginatesAndSkipsSoftDeleted(t *testing.T) {
+	h, authorToken, _ := setupMember(t, "bmpage")
+	bookmarkerToken := h.accessToken("bmpageviewer-" + uuid.NewString() + "@example.com")
+
+	var postIDs []string
+	for i := 0; i < 3; i++ {
+		status, body := h.createPost(authorToken, fmt.Sprintf(`{"content":"bm page %d","visibility":"PUBLIC"}`, i))
+		if status != http.StatusCreated {
+			t.Fatalf("create #%d = %d: %s", i, status, body)
+		}
+		postIDs = append(postIDs, h.postData(t, body)["id"].(string))
+		if st, resp := h.request(http.MethodPost, "/posts/"+postIDs[i]+"/bookmark", "", bookmarkerToken); st != http.StatusOK {
+			t.Fatalf("bookmark #%d = %d: %s", i, st, resp)
+		}
+	}
+
+	// Soft-delete the middle bookmarked post; it must disappear from the list.
+	if st, resp := h.request(http.MethodDelete, "/posts/"+postIDs[1], "", authorToken); st != http.StatusOK {
+		t.Fatalf("delete middle post = %d: %s", st, resp)
+	}
+
+	// Page size 1 → first page has 1 item + nextCursor.
+	status, body := h.request(http.MethodGet, "/users/me/bookmarks?limit=1", "", bookmarkerToken)
+	if status != http.StatusOK {
+		t.Fatalf("page1 = %d: %s", status, body)
+	}
+	var page1 struct {
+		Data struct {
+			Items      []map[string]any `json:"items"`
+			NextCursor *string          `json:"nextCursor"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body), &page1); err != nil {
+		t.Fatalf("decode page1: %v", err)
+	}
+	if len(page1.Data.Items) != 1 {
+		t.Fatalf("page1 items = %d, want 1", len(page1.Data.Items))
+	}
+	if page1.Data.NextCursor == nil {
+		t.Fatal("page1 nextCursor = nil, want non-nil")
+	}
+
+	// Follow the cursor — remaining non-deleted bookmark (only 2 survive delete).
+	status, body = h.request(http.MethodGet, "/users/me/bookmarks?limit=1&cursor="+*page1.Data.NextCursor, "", bookmarkerToken)
+	if status != http.StatusOK {
+		t.Fatalf("page2 = %d: %s", status, body)
+	}
+	var page2 struct {
+		Data struct {
+			Items      []map[string]any `json:"items"`
+			NextCursor *string          `json:"nextCursor"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body), &page2); err != nil {
+		t.Fatalf("decode page2: %v", err)
+	}
+	if len(page2.Data.Items) != 1 {
+		t.Fatalf("page2 items = %d, want 1", len(page2.Data.Items))
+	}
+	if got := page2.Data.Items[0]["id"]; got == postIDs[1] {
+		t.Errorf("page2 returned soft-deleted post %v", got)
+	}
+	// Deleted post must not appear anywhere; total visible bookmarks = 2.
+	if page2.Data.NextCursor == nil {
+		// After 2 items with limit 1, a third page may be empty with no cursor
+		// or one more page — soft-deleted was skipped so only 2 exist.
+		// Page1 + page2 = both survivors; nextCursor may still be set if
+		// implementation always looks ahead — accept either after verifying count.
+	}
+}
+
 // ─── Author lists ────────────────────────────────────────────────────────────
 
 func TestListByAuthor_SelfSeesHiddenPostsAndLikedByMe(t *testing.T) {

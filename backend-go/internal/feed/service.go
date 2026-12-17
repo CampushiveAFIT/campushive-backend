@@ -328,19 +328,31 @@ func (s *Service) assemble(
 	}
 
 	likedSet := make(map[string]bool)
-	if len(postIDs) > 0 {
-		rows, err := s.db.Pool.Query(ctx, `
+	bookmarkedSet := make(map[string]bool)
+	if len(postIDs) > 0 && vctx.UserID != "" {
+		if rows, err := s.db.Pool.Query(ctx, `
 			SELECT "postId" FROM "Like" WHERE "userId" = $1 AND "postId" = ANY($2)`,
 			vctx.UserID, postIDs,
-		)
-		if err == nil {
-			defer rows.Close()
+		); err == nil {
 			for rows.Next() {
 				var pID string
 				if err := rows.Scan(&pID); err == nil {
 					likedSet[pID] = true
 				}
 			}
+			rows.Close()
+		}
+		if rows, err := s.db.Pool.Query(ctx, `
+			SELECT "postId" FROM "Bookmark" WHERE "userId" = $1 AND "postId" = ANY($2)`,
+			vctx.UserID, postIDs,
+		); err == nil {
+			for rows.Next() {
+				var pID string
+				if err := rows.Scan(&pID); err == nil {
+					bookmarkedSet[pID] = true
+				}
+			}
+			rows.Close()
 		}
 	}
 
@@ -356,18 +368,19 @@ func (s *Service) assemble(
 					DisplayName: p.AuthorName,
 					AvatarURL:   p.AuthorAvatar,
 				},
-				UniversityID: p.UniversityID,
-				CommunityID:  p.CommunityID,
-				EventID:      p.EventID,
-				Content:      p.Content,
-				Visibility:   p.Visibility,
-				LikeCount:    p.LikeCount,
-				CommentCount: p.CommentCount,
-				LikedByMe:    likedSet[p.ID],
-				Event:        nil,
-				DeletedAt:    p.DeletedAt,
-				CreatedAt:    p.CreatedAt,
-				UpdatedAt:    p.UpdatedAt,
+				UniversityID:   p.UniversityID,
+				CommunityID:    p.CommunityID,
+				EventID:        p.EventID,
+				Content:        p.Content,
+				Visibility:     p.Visibility,
+				LikeCount:      p.LikeCount,
+				CommentCount:   p.CommentCount,
+				LikedByMe:      likedSet[p.ID],
+				BookmarkedByMe: bookmarkedSet[p.ID],
+				Event:          nil,
+				DeletedAt:      p.DeletedAt,
+				CreatedAt:      p.CreatedAt,
+				UpdatedAt:      p.UpdatedAt,
 			}
 			items = append(items, FeedItem{
 				Type:      FeedItemPost,
