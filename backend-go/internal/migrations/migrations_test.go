@@ -197,6 +197,7 @@ func TestMigrationsApplyToVirginDatabase(t *testing.T) {
 		"CommunityMembership", "Follow", "Block", "Post", "Like", "Comment",
 		"Event", "Ticket", "DomainEvent", "Notification", "NotificationPreference",
 		"Conversation", "ConversationMember", "Message", "Bookmark",
+		"Hashtag", "PostHashtag", "PostMention",
 	} {
 		if !contains(schema.Tables, table) {
 			t.Errorf("missing table %q after migration", table)
@@ -225,6 +226,9 @@ func TestMigrationsApplyToVirginDatabase(t *testing.T) {
 		"ConversationMember_conversationId_userId_key",
 		"Like_userId_postId_key",
 		"Bookmark_userId_postId_key",
+		"Hashtag_name_key",
+		"PostHashtag_pkey",
+		"PostMention_pkey",
 		"UniversityMembership_userId_universityId_key",
 		"DomainEvent_status_availableAt_idx",
 	} {

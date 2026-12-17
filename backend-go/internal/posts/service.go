@@ -189,13 +189,18 @@ func (s *Service) Create(ctx context.Context, authorID string, req CreatePostReq
 
 	now := s.now()
 	postID := uuid.NewString()
-	if err := s.db.Pool.QueryRow(ctx, `
-		INSERT INTO "Post" ("id","authorId","universityId","communityId","content","visibility","eventId","createdAt","updatedAt")
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
-		RETURNING "id"`,
-		postID, authorID, membership.UniversityID, communityID, req.Content, visibility, eventID, now,
-	).Scan(&postID); err != nil {
-		return PostView{}, fmt.Errorf("insert post: %w", err)
+	if err := s.db.InTx(ctx, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO "Post" ("id","authorId","universityId","communityId","content","visibility","eventId","createdAt","updatedAt")
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
+			RETURNING "id"`,
+			postID, authorID, membership.UniversityID, communityID, req.Content, visibility, eventID, now,
+		).Scan(&postID); err != nil {
+			return fmt.Errorf("insert post: %w", err)
+		}
+		return s.syncPostTags(ctx, tx, postID, membership.UniversityID, req.Content)
+	}); err != nil {
+		return PostView{}, err
 	}
 
 	created, err := s.loadPostRow(ctx, postID)
@@ -206,7 +211,11 @@ func (s *Service) Create(ctx context.Context, authorID string, req CreatePostReq
 	if err != nil {
 		return PostView{}, err
 	}
-	return toPostView(created, false, false, vctx), nil
+	views := []PostView{toPostView(created, false, false, vctx)}
+	if err := DecorateTags(ctx, s.db, views); err != nil {
+		return PostView{}, err
+	}
+	return views[0], nil
 }
 
 // eventRefRow is the slice of an Event row needed to validate a reference.
@@ -280,7 +289,11 @@ func (s *Service) Detail(ctx context.Context, viewerID, postID string) (PostView
 	if err != nil {
 		return PostView{}, err
 	}
-	return toPostView(p, liked, bookmarked, vctx), nil
+	views := []PostView{toPostView(p, liked, bookmarked, vctx)}
+	if err := DecorateTags(ctx, s.db, views); err != nil {
+		return PostView{}, err
+	}
+	return views[0], nil
 }
 
 // ------------------------------------------------------------------ Update
@@ -316,13 +329,25 @@ func (s *Service) Update(ctx context.Context, viewerID, postID string, req Updat
 		if err != nil {
 			return PostView{}, err
 		}
-		return toPostView(p, liked, bookmarked, vctx), nil
+		views := []PostView{toPostView(p, liked, bookmarked, vctx)}
+		if err := DecorateTags(ctx, s.db, views); err != nil {
+			return PostView{}, err
+		}
+		return views[0], nil
 	}
 	args = append(args, s.now())
 	sets = append(sets, fmt.Sprintf(`"updatedAt" = $%d`, len(args)))
-	if _, err := s.db.Pool.Exec(ctx,
-		`UPDATE "Post" SET `+strings.Join(sets, ", ")+` WHERE "id" = $1`, args...); err != nil {
-		return PostView{}, fmt.Errorf("update post: %w", err)
+	if err := s.db.InTx(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx,
+			`UPDATE "Post" SET `+strings.Join(sets, ", ")+` WHERE "id" = $1`, args...); err != nil {
+			return fmt.Errorf("update post: %w", err)
+		}
+		if req.Content != nil {
+			return s.syncPostTags(ctx, tx, postID, p.UniversityID, *req.Content)
+		}
+		return nil
+	}); err != nil {
+		return PostView{}, err
 	}
 	updated, err := s.loadPostRow(ctx, postID)
 	if err != nil {
@@ -336,7 +361,11 @@ func (s *Service) Update(ctx context.Context, viewerID, postID string, req Updat
 	if err != nil {
 		return PostView{}, err
 	}
-	return toPostView(updated, liked, bookmarked, vctx), nil
+	views := []PostView{toPostView(updated, liked, bookmarked, vctx)}
+	if err := DecorateTags(ctx, s.db, views); err != nil {
+		return PostView{}, err
+	}
+	return views[0], nil
 }
 
 // ------------------------------------------------------------------ Remove
@@ -489,6 +518,9 @@ func (s *Service) pagedPosts(ctx context.Context, viewerID string, vctx ViewerCo
 	for _, p := range paged.Items {
 		items = append(items, toPostView(p, liked[p.ID], bookmarked[p.ID], vctx))
 	}
+	if err := DecorateTags(ctx, s.db, items); err != nil {
+		return httpx.PageResult[PostView]{}, err
+	}
 	return httpx.PageResult[PostView]{Items: items, NextCursor: paged.NextCursor}, nil
 }
 
@@ -540,6 +572,9 @@ func (s *Service) pagedPostsOwn(ctx context.Context, authorID string, vctx Viewe
 	items := make([]PostView, 0, len(paged.Items))
 	for _, p := range paged.Items {
 		items = append(items, toPostView(p, liked[p.ID], bookmarked[p.ID], vctx))
+	}
+	if err := DecorateTags(ctx, s.db, items); err != nil {
+		return httpx.PageResult[PostView]{}, err
 	}
 	return httpx.PageResult[PostView]{Items: items, NextCursor: paged.NextCursor}, nil
 }
@@ -979,6 +1014,9 @@ func SearchVisiblePosts(ctx context.Context, db *database.DB, vctx ViewerContext
 	for _, p := range matched {
 		out = append(out, toPostView(p, liked[p.ID], bookmarked[p.ID], vctx))
 	}
+	if err := DecorateTags(ctx, db, out); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -1090,13 +1128,14 @@ func (s *Service) ListBookmarks(ctx context.Context, viewerID string, page httpx
 		cursorWhere = ` AND (b."createdAt" < $2 OR (b."createdAt" = $2 AND b."id" < $3))`
 	}
 	args = append(args, page.Limit+1)
+	limitN := fmt.Sprintf("$%d", len(args))
 
 	query := `SELECT ` + postColumns + `,
 			b."createdAt", b."id"
 		` + postJoins + `
 		JOIN "Bookmark" b ON b."postId" = p."id" AND b."userId" = $1
 		WHERE p."deletedAt" IS NULL` + cursorWhere + `
-		ORDER BY b."createdAt" DESC, b."id" DESC LIMIT ` + fmt.Sprint(len(args))
+		ORDER BY b."createdAt" DESC, b."id" DESC LIMIT ` + limitN
 
 	rows, err := s.db.Pool.Query(ctx, query, args...)
 	if err != nil {
@@ -1148,6 +1187,9 @@ func (s *Service) ListBookmarks(ctx context.Context, viewerID string, page httpx
 		// Every item in this list is a bookmark of the viewer.
 		items = append(items, toPostView(p, liked[p.ID], true, vctx))
 	}
+	if err := DecorateTags(ctx, s.db, items); err != nil {
+		return httpx.PageResult[PostView]{}, err
+	}
 
 	result := httpx.PageResult[PostView]{Items: items}
 	if more && len(brows) > 0 {
@@ -1156,4 +1198,78 @@ func (s *Service) ListBookmarks(ctx context.Context, viewerID string, page httpx
 		result.NextCursor = &enc
 	}
 	return result, nil
+}
+
+// ------------------------------------------------------------------ Hashtags
+
+// HashtagView is a hashtag suggestion/search result.
+type HashtagView struct {
+	Name      string `json:"name"`
+	PostCount int    `json:"postCount"`
+}
+
+// normalizeHashtagName lowercases and strips a leading #.
+func normalizeHashtagName(raw string) string {
+	return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "#"))
+}
+
+// SearchHashtags returns hashtags matching q (prefix), most-used first.
+func (s *Service) SearchHashtags(ctx context.Context, q string, limit int) ([]HashtagView, error) {
+	name := normalizeHashtagName(q)
+	if name == "" {
+		return []HashtagView{}, nil
+	}
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+	rows, err := s.db.Pool.Query(ctx, `
+		SELECT h."name", (
+			SELECT COUNT(*)
+			FROM "PostHashtag" ph
+			JOIN "Post" p ON p."id" = ph."postId" AND p."deletedAt" IS NULL
+			WHERE ph."hashtagId" = h."id"
+		)
+		FROM "Hashtag" h
+		WHERE h."name" LIKE $1 || '%'
+		ORDER BY 2 DESC, h."name" ASC
+		LIMIT $2`, name, limit)
+	if err != nil {
+		return nil, fmt.Errorf("search hashtags: %w", err)
+	}
+	defer rows.Close()
+	out := make([]HashtagView, 0, limit)
+	for rows.Next() {
+		var hv HashtagView
+		if err := rows.Scan(&hv.Name, &hv.PostCount); err != nil {
+			return nil, fmt.Errorf("scan hashtag: %w", err)
+		}
+		out = append(out, hv)
+	}
+	return out, rows.Err()
+}
+
+// ListByHashtag returns visible posts carrying the hashtag (name without #).
+func (s *Service) ListByHashtag(ctx context.Context, viewerID, rawName string, page httpx.Page) (httpx.PageResult[PostView], error) {
+	name := normalizeHashtagName(rawName)
+	if name == "" || len(name) > maxHashtagNameLen {
+		return httpx.PageResult[PostView]{}, httpx.NotFoundMessage("Hashtag not found.")
+	}
+	var exists bool
+	if err := s.db.Pool.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM "Hashtag" WHERE "name" = $1)`, name).Scan(&exists); err != nil {
+		return httpx.PageResult[PostView]{}, fmt.Errorf("get hashtag: %w", err)
+	}
+	if !exists {
+		return httpx.PageResult[PostView]{}, httpx.NotFoundMessage("Hashtag not found.")
+	}
+
+	vctx, err := LoadViewerContext(ctx, s.db, viewerID)
+	if err != nil {
+		return httpx.PageResult[PostView]{}, err
+	}
+	extra := ` AND EXISTS (
+		SELECT 1 FROM "PostHashtag" ph
+		JOIN "Hashtag" h ON h."id" = ph."hashtagId"
+		WHERE ph."postId" = p."id" AND h."name" = $1)`
+	return s.pagedPosts(ctx, viewerID, vctx, extra, []any{name}, page)
 }

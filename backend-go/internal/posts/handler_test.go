@@ -679,8 +679,9 @@ func TestBookmark_SecretPostForbiddenToNonAuthor(t *testing.T) {
 	}
 	postID := h.postData(t, body)["id"].(string)
 
-	if st, resp := h.request(http.MethodPost, "/posts/"+postID+"/bookmark", "", otherToken); st != http.StatusForbidden {
-		t.Errorf("bookmark forbidden post = %d, want 403: %s", st, resp)
+	// Invisible posts are indistinguishable from missing ones (404).
+	if st, resp := h.request(http.MethodPost, "/posts/"+postID+"/bookmark", "", otherToken); st != http.StatusNotFound {
+		t.Errorf("bookmark invisible post = %d, want 404: %s", st, resp)
 	}
 
 	// Missing post → 404.
@@ -758,6 +759,232 @@ func TestListBookmarks_CursorPaginatesAndSkipsSoftDeleted(t *testing.T) {
 		// or one more page — soft-deleted was skipped so only 2 exist.
 		// Page1 + page2 = both survivors; nextCursor may still be set if
 		// implementation always looks ahead — accept either after verifying count.
+	}
+}
+
+// ─── Hashtags & mentions ─────────────────────────────────────────────────────
+
+func setDisplayName(t *testing.T, h *harness, token, name string) {
+	t.Helper()
+	st, body := h.request(http.MethodPatch, "/users/me", fmt.Sprintf(`{"displayName":%q}`, name), token)
+	if st != http.StatusOK {
+		t.Fatalf("set displayName = %d: %s", st, body)
+	}
+}
+
+func TestHashtags_ExtractedOnCreateAndListedByTag(t *testing.T) {
+	h, token, _ := setupMember(t, "hashcreate")
+
+	status, body := h.createPost(token,
+		`{"content":"Loving #CampusLife and #hackathon2026 today! #campuslife again","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	data := h.postData(t, body)
+	postID := data["id"].(string)
+
+	hashes, ok := data["hashtags"].([]any)
+	if !ok {
+		t.Fatalf("hashtags missing or not array: %v", data["hashtags"])
+	}
+	// Lowercased, unique, first-seen order.
+	want := []string{"campuslife", "hackathon2026"}
+	if len(hashes) != len(want) {
+		t.Fatalf("hashtags = %v, want %v", hashes, want)
+	}
+	for i, w := range want {
+		if hashes[i] != w {
+			t.Errorf("hashtags[%d] = %v, want %s", i, hashes[i], w)
+		}
+	}
+
+	// Detail includes the same hashtags.
+	status, body = h.request(http.MethodGet, "/posts/"+postID, "", token)
+	if status != http.StatusOK {
+		t.Fatalf("detail = %d: %s", status, body)
+	}
+	if hs := h.postData(t, body)["hashtags"]; len(hs.([]any)) != 2 {
+		t.Errorf("detail hashtags = %v, want 2", hs)
+	}
+
+	// Hashtag browse list returns the post.
+	status, body = h.request(http.MethodGet, "/hashtags/campuslife/posts", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("hashtag posts = %d: %s", status, body)
+	}
+	items := h.postListItems(t, body)
+	if len(items) != 1 {
+		t.Fatalf("hashtag items = %d, want 1", len(items))
+	}
+	if items[0]["id"] != postID {
+		t.Errorf("item id = %v, want %s", items[0]["id"], postID)
+	}
+}
+
+func TestHashtags_SearchSuggestAndUnknownTag(t *testing.T) {
+	h, token, _ := setupMember(t, "hashsearch")
+
+	if st, body := h.createPost(token, `{"content":"#physics101 notes","visibility":"PUBLIC"}`); st != http.StatusCreated {
+		t.Fatalf("create = %d: %s", st, body)
+	}
+	if st, body := h.createPost(token, `{"content":"#physicslab day","visibility":"PUBLIC"}`); st != http.StatusCreated {
+		t.Fatalf("create = %d: %s", st, body)
+	}
+
+	status, body := h.request(http.MethodGet, "/hashtags?q=phys", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("search = %d: %s", status, body)
+	}
+	var payload struct {
+		Data struct {
+			Items []map[string]any `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body), &payload); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(payload.Data.Items) != 2 {
+		t.Fatalf("suggest items = %d, want 2: %s", len(payload.Data.Items), body)
+	}
+	// Most-used first; both have 1 post so alphabetical.
+	names := []string{payload.Data.Items[0]["name"].(string), payload.Data.Items[1]["name"].(string)}
+	if names[0] != "physics101" || names[1] != "physicslab" {
+		t.Errorf("suggest order = %v, want [physics101 physicslab]", names)
+	}
+	if _, ok := payload.Data.Items[0]["postCount"]; !ok {
+		t.Error("suggest item missing postCount")
+	}
+
+	// Unknown hashtag → 404.
+	status, body = h.request(http.MethodGet, "/hashtags/nope123/posts", "", token)
+	if status != http.StatusNotFound {
+		t.Errorf("unknown tag = %d, want 404: %s", status, body)
+	}
+}
+
+func TestHashtags_UpdatePostResyncs(t *testing.T) {
+	h, token, _ := setupMember(t, "hashupdate")
+
+	status, body := h.createPost(token, `{"content":"#oldtag hello","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	postID := h.postData(t, body)["id"].(string)
+
+	status, body = h.request(http.MethodPatch, "/posts/"+postID,
+		`{"content":"#newtag world"}`, token)
+	if status != http.StatusOK {
+		t.Fatalf("update = %d: %s", status, body)
+	}
+	hashes := h.postData(t, body)["hashtags"].([]any)
+	if len(hashes) != 1 || hashes[0] != "newtag" {
+		t.Fatalf("hashtags after update = %v, want [newtag]", hashes)
+	}
+
+	// Old tag no longer lists the post.
+	status, body = h.request(http.MethodGet, "/hashtags/oldtag/posts", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("oldtag list = %d: %s", status, body)
+	}
+	if items := h.postListItems(t, body); len(items) != 0 {
+		t.Errorf("oldtag items = %d, want 0", len(items))
+	}
+}
+
+func TestHashtags_SoftDeletedPostExcludedFromTagList(t *testing.T) {
+	h, token, _ := setupMember(t, "hashdel")
+
+	status, body := h.createPost(token, `{"content":"#doomed post","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	postID := h.postData(t, body)["id"].(string)
+
+	if st, resp := h.request(http.MethodDelete, "/posts/"+postID, "", token); st != http.StatusOK {
+		t.Fatalf("delete = %d: %s", st, resp)
+	}
+
+	status, body = h.request(http.MethodGet, "/hashtags/doomed/posts", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("list = %d: %s", status, body)
+	}
+	if items := h.postListItems(t, body); len(items) != 0 {
+		t.Errorf("items after soft-delete = %d, want 0", len(items))
+	}
+}
+
+func TestMentions_ResolveAndAmbiguousSkipped(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "mentresolve")
+	adaToken := h.accessToken("ada-" + uuid.NewString() + "@example.com")
+	if st := h.joinUniversity(adaToken, uniID); st != http.StatusOK {
+		t.Fatalf("join ada = %d", st)
+	}
+	setDisplayName(t, h, authorToken, "Author Person")
+	setDisplayName(t, h, adaToken, "Ada Lovelace")
+
+	// Unique mention resolves (space-stripped match: @AdaLovelace → "Ada Lovelace").
+	status, body := h.createPost(authorToken,
+		`{"content":"hi @AdaLovelace and @nobodyhere","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	data := h.postData(t, body)
+	mentions, ok := data["mentions"].([]any)
+	if !ok {
+		t.Fatalf("mentions missing: %v", data["mentions"])
+	}
+	if len(mentions) != 1 {
+		t.Fatalf("mentions = %v, want exactly 1 resolved", mentions)
+	}
+	m0 := mentions[0].(map[string]any)
+	if m0["displayName"] != "Ada Lovelace" {
+		t.Errorf("mention displayName = %v, want Ada Lovelace", m0["displayName"])
+	}
+	if _, ok := m0["userId"]; !ok {
+		t.Error("mention missing userId")
+	}
+
+	// Two users with the same displayName in the same university → ambiguous, skipped.
+	bob1 := h.accessToken("bob1-" + uuid.NewString() + "@example.com")
+	bob2 := h.accessToken("bob2-" + uuid.NewString() + "@example.com")
+	if st := h.joinUniversity(bob1, uniID); st != http.StatusOK {
+		t.Fatalf("join bob1 = %d", st)
+	}
+	if st := h.joinUniversity(bob2, uniID); st != http.StatusOK {
+		t.Fatalf("join bob2 = %d", st)
+	}
+	setDisplayName(t, h, bob1, "Bob Twin")
+	setDisplayName(t, h, bob2, "Bob Twin")
+
+	status, body = h.createPost(authorToken,
+		`{"content":"hey @BobTwin","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create ambiguous = %d: %s", status, body)
+	}
+	if ms := h.postData(t, body)["mentions"].([]any); len(ms) != 0 {
+		t.Errorf("ambiguous mentions = %v, want 0", ms)
+	}
+}
+
+func TestMentions_ExactDisplayNameMatch(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "mentexact")
+	carol := h.accessToken("carol-" + uuid.NewString() + "@example.com")
+	if st := h.joinUniversity(carol, uniID); st != http.StatusOK {
+		t.Fatalf("join carol = %d", st)
+	}
+	setDisplayName(t, h, carol, "carol")
+
+	status, body := h.createPost(authorToken,
+		`{"content":"ping @carol","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	ms := h.postData(t, body)["mentions"].([]any)
+	if len(ms) != 1 {
+		t.Fatalf("mentions = %v, want 1", ms)
+	}
+	if ms[0].(map[string]any)["displayName"] != "carol" {
+		t.Errorf("displayName = %v", ms[0].(map[string]any)["displayName"])
 	}
 }
 

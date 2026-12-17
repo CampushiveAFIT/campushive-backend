@@ -2,6 +2,8 @@ package posts
 
 import (
 	"net/http"
+	"strconv"
+	"strings"
 
 	"campus-hive/backend-go/internal/database"
 	"campus-hive/backend-go/internal/httpx"
@@ -21,7 +23,7 @@ func NewHandler(db *database.DB) *Handler {
 	return &Handler{service: NewService(db)}
 }
 
-func (h *Handler) Register(posts, comments, users, universities, communities chi.Router) {
+func (h *Handler) Register(posts, comments, users, universities, communities, hashtags chi.Router) {
 	posts.Post("/", h.create)
 	posts.Get("/{id}", h.detail)
 	posts.Patch("/{id}", h.update)
@@ -40,6 +42,9 @@ func (h *Handler) Register(posts, comments, users, universities, communities chi
 	users.Get("/{id}/posts", h.listByAuthor)
 	universities.Get("/{slug}/posts", h.listByUniversity)
 	communities.Get("/{id}/posts", h.listByCommunity)
+
+	hashtags.Get("/", h.searchHashtags)
+	hashtags.Get("/{name}/posts", h.listByHashtag)
 }
 
 func requireUUID(w http.ResponseWriter, r *http.Request, param string) (string, bool) {
@@ -370,6 +375,41 @@ func (h *Handler) listByCommunity(w http.ResponseWriter, r *http.Request) {
 	}
 	viewerID := identity.PrincipalFromRequest(r).Subject
 	result, err := h.service.ListByCommunity(r.Context(), viewerID, id, page)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) searchHashtags(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	limit := 20
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 50 {
+			httpx.WriteError(w, httpx.NewError(http.StatusBadRequest, httpx.CodeValidationError, "limit must be between 1 and 50."))
+			return
+		}
+		limit = n
+	}
+	result, err := h.service.SearchHashtags(r.Context(), q, limit)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": result})
+}
+
+func (h *Handler) listByHashtag(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	page, err := httpx.ParsePage(r)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	viewerID := identity.PrincipalFromRequest(r).Subject
+	result, err := h.service.ListByHashtag(r.Context(), viewerID, name, page)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

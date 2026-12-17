@@ -37,6 +37,8 @@ type PostView struct {
 	CommentCount   int               `json:"commentCount"`
 	LikedByMe      bool              `json:"likedByMe"`
 	BookmarkedByMe bool              `json:"bookmarkedByMe"`
+	Hashtags       []string          `json:"hashtags"`
+	Mentions       []MentionView     `json:"mentions"`
 	Event          *EventSummaryView `json:"event"`
 	DeletedAt      *time.Time        `json:"deletedAt"`
 	CreatedAt      time.Time         `json:"createdAt"`
@@ -127,6 +129,8 @@ func toPostView(p postRow, likedByMe, bookmarkedByMe bool, vctx ViewerContext) P
 		CommentCount:   p.CommentCount,
 		LikedByMe:      likedByMe,
 		BookmarkedByMe: bookmarkedByMe,
+		Hashtags:       []string{},
+		Mentions:       []MentionView{},
 		Event:          eventSummaryOf(p, vctx),
 		DeletedAt:      p.DeletedAt,
 		CreatedAt:      p.CreatedAt,

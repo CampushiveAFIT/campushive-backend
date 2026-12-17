@@ -286,6 +286,14 @@ func documentUniversityPaths(document *openapi.Document) {
 		Summary: "List the viewer's bookmarked posts (newest bookmark first)", Tags: []string{"posts"}, Security: bearer,
 		Responses: map[string]any{"200": jsonResponse("Paginated posts with bookmarkedByMe=true."), "401": jsonResponse("Unauthorized.")},
 	})
+	document.AddPath("/hashtags", "get", openapi.Operation{
+		Summary: "Search hashtags by prefix (most-used first)", Tags: []string{"posts"}, Security: bearer,
+		Responses: map[string]any{"200": jsonResponse("{items: [{name, postCount}]}."), "401": jsonResponse("Unauthorized.")},
+	})
+	document.AddPath("/hashtags/{name}/posts", "get", openapi.Operation{
+		Summary: "List visible posts with a hashtag", Tags: []string{"posts"}, Security: bearer,
+		Responses: map[string]any{"200": jsonResponse("Paginated posts."), "404": jsonResponse("Hashtag not found.")},
+	})
 	document.AddPath("/posts/{id}/comments", "post", openapi.Operation{
 		Summary: "Comment on a post", Tags: []string{"posts"}, Security: bearer,
 		RequestBody: jsonBody("CreateCommentRequest"),

@@ -99,6 +99,16 @@ func (h *harness) accessToken(email string) string {
 	return payload.Data.AccessToken
 }
 
+func (h *harness) getUserID(email string) string {
+	h.t.Helper()
+	var id string
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT "id" FROM "User" WHERE "email" = $1`, email).Scan(&id); err != nil {
+		h.t.Fatalf("get user id for %s: %v", email, err)
+	}
+	return id
+}
+
 func (h *harness) seedUniversity(name, slug string, isActive bool) string {
 	h.t.Helper()
 	id := uuid.NewString()
@@ -343,7 +353,8 @@ func TestFeedUniversity_UnknownUniversity(t *testing.T) {
 
 func TestFeedCommunity_PrivateRequiresMembership(t *testing.T) {
 	h, ownerToken, uniID := setupMember(t, "feedcom")
-	memberToken := h.accessToken("comfeed-" + uuid.NewString() + "@example.com")
+	memberEmail := "comfeed-" + uuid.NewString() + "@example.com"
+	memberToken := h.accessToken(memberEmail)
 	h.joinUniversity(memberToken, uniID)
 	strangerToken := h.accessToken("strangerfeed-" + uuid.NewString() + "@example.com")
 	h.joinUniversity(strangerToken, uniID)
@@ -364,13 +375,18 @@ func TestFeedCommunity_PrivateRequiresMembership(t *testing.T) {
 	}
 	comID := comPayload.Data.ID
 
-	// Owner joins community and posts.
-	if status, body := h.request(http.MethodPost, "/communities/"+comID+"/join", `{}`, ownerToken); status != http.StatusOK {
-		t.Fatalf("owner join = %d %s", status, body)
+	// Owner is auto-enrolled on create. PRIVATE join is invite-only, so seed
+	// the member row directly (as an invite would).
+	memberID := h.getUserID(memberEmail)
+	now := time.Now()
+	if _, err := h.db.Pool.Exec(context.Background(), `
+		INSERT INTO "CommunityMembership" ("id","userId","communityId","role","status","createdAt","updatedAt")
+		VALUES ($1,$2,$3,'MEMBER','ACTIVE',$4,$4)
+		ON CONFLICT DO NOTHING`,
+		uuid.NewString(), memberID, comID, now); err != nil {
+		t.Fatalf("seed member: %v", err)
 	}
-	if status, body := h.request(http.MethodPost, "/communities/"+comID+"/join", `{}`, memberToken); status != http.StatusOK {
-		t.Fatalf("member join = %d %s", status, body)
-	}
+
 	status, body = h.request(http.MethodPost, "/posts",
 		fmt.Sprintf(`{"content":"secret chatter","visibility":"COMMUNITY","communityId":%q}`, comID),
 		ownerToken)

@@ -377,6 +377,8 @@ func (s *Service) assemble(
 				CommentCount:   p.CommentCount,
 				LikedByMe:      likedSet[p.ID],
 				BookmarkedByMe: bookmarkedSet[p.ID],
+				Hashtags:       []string{},
+				Mentions:       []posts.MentionView{},
 				Event:          nil,
 				DeletedAt:      p.DeletedAt,
 				CreatedAt:      p.CreatedAt,
@@ -426,6 +428,26 @@ func (s *Service) assemble(
 				Score:     ps.score,
 				Event:     &ev,
 			})
+		}
+	}
+
+	// Batch-load hashtags/mentions for post items.
+	var postPtrs []*posts.PostView
+	for i := range items {
+		if items[i].Post != nil {
+			postPtrs = append(postPtrs, items[i].Post)
+		}
+	}
+	if len(postPtrs) > 0 {
+		views := make([]posts.PostView, len(postPtrs))
+		for i, p := range postPtrs {
+			views[i] = *p
+		}
+		if err := posts.DecorateTags(ctx, s.db, views); err != nil {
+			return FeedPage{}, err
+		}
+		for i, p := range postPtrs {
+			*p = views[i]
 		}
 	}
 

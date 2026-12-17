@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -198,7 +199,7 @@ type searchResults struct {
 
 func (h *harness) search(t *testing.T, token, query, typ string, limit int) (int, searchResults) {
 	t.Helper()
-	path := fmt.Sprintf("/search?q=%s", strings.TrimSpace(query))
+	path := "/search?q=" + url.QueryEscape(strings.TrimSpace(query))
 	if typ != "" {
 		path += "&type=" + typ
 	}
