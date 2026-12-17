@@ -8,22 +8,23 @@ import (
 
 	"campus-hive/backend-go/internal/auth"
 	"campus-hive/backend-go/internal/config"
+	"campus-hive/backend-go/internal/database"
 
 	sio "github.com/shishir1290/gsocketio"
 )
 
 // Server wraps the gsocketio server with notification-specific functionality.
 type Server struct {
-	sio      *sio.Server
-	auth     *AuthHandler
-	logger   *slog.Logger
-	emitFunc func(userID string, payload any)
+	sio         *sio.Server
+	auth        *AuthHandler
+	logger      *slog.Logger
+	emitFunc    func(userID string, payload any)
 	corsOrigins []string
 }
 
 // NewServer creates a new realtime server.
-func NewServer(cfg config.Config, tokenService *auth.TokenService, logger *slog.Logger) *Server {
-	authHandler := NewAuthHandler(tokenService, cfg, logger)
+func NewServer(cfg config.Config, tokenService *auth.TokenService, logger *slog.Logger, databases ...*database.DB) *Server {
+	authHandler := NewAuthHandler(tokenService, cfg, logger, databases...)
 
 	srv := &Server{
 		sio:         sio.New(nil),

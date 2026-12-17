@@ -4,12 +4,46 @@ import "campus-hive/backend-go/internal/openapi"
 
 func documentModerationPaths(document *openapi.Document) {
 	bearer := []map[string][]any{{"access-token": {}}}
+	createReportBody := map[string]any{
+		"required": true,
+		"content": map[string]any{"application/json": map[string]any{"schema": map[string]any{
+			"type":     "object",
+			"required": []string{"targetType", "targetId", "reason"},
+			"properties": map[string]any{
+				"targetType": map[string]any{"type": "string", "enum": []string{"USER", "POST", "COMMENT", "COMMUNITY", "EVENT", "MESSAGE"}},
+				"targetId":   map[string]any{"type": "string", "format": "uuid"},
+				"reason":     map[string]any{"type": "string", "minLength": 3, "maxLength": 500},
+				"details":    map[string]any{"type": "string", "maxLength": 2000},
+			},
+		}}},
+	}
+	resolveReportBody := map[string]any{
+		"required": true,
+		"content": map[string]any{"application/json": map[string]any{"schema": map[string]any{
+			"type":     "object",
+			"required": []string{"status", "resolution"},
+			"properties": map[string]any{
+				"status":     map[string]any{"type": "string", "enum": []string{"REVIEWED", "ACTIONED", "DISMISSED"}},
+				"resolution": map[string]any{"type": "string", "minLength": 3, "maxLength": 2000},
+			},
+		}}},
+	}
+	suspendUserBody := map[string]any{
+		"required": true,
+		"content": map[string]any{"application/json": map[string]any{"schema": map[string]any{
+			"type":     "object",
+			"required": []string{"reason"},
+			"properties": map[string]any{
+				"reason": map[string]any{"type": "string", "minLength": 3, "maxLength": 2000},
+			},
+		}}},
+	}
 
 	document.AddPath("/reports", "post", openapi.Operation{
 		Summary:     "Create a moderation report",
 		Tags:        []string{"moderation"},
 		Security:    bearer,
-		RequestBody: jsonBody("CreateReportRequest"),
+		RequestBody: createReportBody,
 		Responses: map[string]any{
 			"201": jsonResponse("Report created."),
 			"400": jsonResponse("Invalid report."),
@@ -34,7 +68,7 @@ func documentModerationPaths(document *openapi.Document) {
 		Tags:        []string{"moderation"},
 		Security:    bearer,
 		Parameters:  []map[string]any{{"name": "id", "in": "path", "required": true, "schema": map[string]any{"type": "string", "format": "uuid"}}},
-		RequestBody: jsonBody("ResolveReportRequest"),
+		RequestBody: resolveReportBody,
 		Responses: map[string]any{
 			"200": jsonResponse("Resolved report."),
 			"400": jsonResponse("Invalid resolution."),
@@ -47,7 +81,7 @@ func documentModerationPaths(document *openapi.Document) {
 		Tags:        []string{"moderation"},
 		Security:    bearer,
 		Parameters:  []map[string]any{{"name": "id", "in": "path", "required": true, "schema": map[string]any{"type": "string", "format": "uuid"}}},
-		RequestBody: jsonBody("SuspendUserRequest"),
+		RequestBody: suspendUserBody,
 		Responses: map[string]any{
 			"200": jsonResponse("User suspended."),
 			"400": jsonResponse("Invalid suspension."),

@@ -7,6 +7,8 @@ import (
 
 	"campus-hive/backend-go/internal/auth"
 	"campus-hive/backend-go/internal/config"
+	"campus-hive/backend-go/internal/database"
+	"campus-hive/backend-go/internal/identity"
 
 	sio "github.com/shishir1290/gsocketio"
 )
@@ -14,13 +16,19 @@ import (
 // AuthHandler holds the dependencies for Socket.IO authentication.
 type AuthHandler struct {
 	tokenService *auth.TokenService
+	verifier     identity.Verifier
 	logger       *slog.Logger
 }
 
 // NewAuthHandler creates a new AuthHandler.
-func NewAuthHandler(tokenService *auth.TokenService, cfg config.Config, logger *slog.Logger) *AuthHandler {
+func NewAuthHandler(tokenService *auth.TokenService, cfg config.Config, logger *slog.Logger, databases ...*database.DB) *AuthHandler {
+	verifier := identity.Verifier(tokenService)
+	if len(databases) > 0 {
+		verifier = auth.NewActiveAccountVerifier(tokenService, databases[0])
+	}
 	return &AuthHandler{
 		tokenService: tokenService,
+		verifier:     verifier,
 		logger:       logger,
 	}
 }
@@ -62,7 +70,7 @@ func (h *AuthHandler) VerifyConnection(c sio.Conn, _ any) (string, error) {
 	}
 
 	// Verify JWT
-	principal, err := h.tokenService.VerifyAccessToken(token)
+	principal, err := h.verifier.VerifyAccessToken(token)
 	if err != nil {
 		h.logger.Debug("rejected socket connection: invalid token", "error", err)
 		return "", fmt.Errorf("invalid token")

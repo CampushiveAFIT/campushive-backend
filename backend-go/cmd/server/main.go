@@ -16,8 +16,8 @@ import (
 	"campus-hive/backend-go/internal/migrations"
 	"campus-hive/backend-go/internal/outbox"
 	"campus-hive/backend-go/internal/ratelimit"
-	"campus-hive/backend-go/internal/redisx"
 	"campus-hive/backend-go/internal/realtime"
+	"campus-hive/backend-go/internal/redisx"
 )
 
 func main() {
@@ -70,7 +70,7 @@ func run() error {
 	tokenService := auth.NewTokenService(cfg.JWT)
 
 	// Create realtime (Socket.IO) server
-	realtimeServer := realtime.NewServer(cfg, tokenService, logger)
+	realtimeServer := realtime.NewServer(cfg, tokenService, logger, db)
 
 	// Create outbox processor
 	outboxProcessor := outbox.NewProcessor(db, realtimeServer, logger)

@@ -10,6 +10,7 @@ import (
 	"campus-hive/backend-go/internal/auth"
 	"campus-hive/backend-go/internal/config"
 	"campus-hive/backend-go/internal/logging"
+	"campus-hive/backend-go/internal/testutil"
 
 	"github.com/google/uuid"
 )
@@ -44,6 +45,33 @@ func TestAuthHandler_VerifyConnection_ValidToken(t *testing.T) {
 	}
 	if result != userID {
 		t.Errorf("expected userID %s, got %s", userID, result)
+	}
+}
+
+func TestAuthHandler_VerifyConnection_RejectsSuspendedUser(t *testing.T) {
+	testutil.SkipIfNoDatabase(t)
+	testutil.ResetDatabase(t)
+	db := testutil.OpenDB(t)
+	cfg := testutil.TestConfig(t)
+	logger := logging.New("debug")
+	tokenService := auth.NewTokenService(cfg.JWT)
+	handler := NewAuthHandler(tokenService, cfg, logger, db)
+
+	userID := uuid.NewString()
+	now := time.Now().UTC()
+	if _, err := db.Pool.Exec(context.Background(), `
+		INSERT INTO "User" ("id","email","passwordHash","role","verificationStatus","isActive","createdAt","updatedAt")
+		VALUES ($1,$2,'hash','STUDENT','UNVERIFIED',false,$3,$3)`,
+		userID, userID+"@test.local", now); err != nil {
+		t.Fatalf("seed suspended user: %v", err)
+	}
+	token, err := tokenService.SignAccessToken(userID, "STUDENT")
+	if err != nil {
+		t.Fatalf("sign access token: %v", err)
+	}
+	mockConn := &mockConn{ctx: map[string]any{"token": token}, namespace: "/"}
+	if _, err := handler.VerifyConnection(mockConn, nil); err == nil {
+		t.Fatal("suspended user Socket.IO connection remained valid")
 	}
 }
 
@@ -260,8 +288,8 @@ func TestConstants(t *testing.T) {
 
 // mockConn implements the minimal sio.Conn interface for testing
 type mockConn struct {
-	ctx        any
-	namespace  string
+	ctx       any
+	namespace string
 }
 
 func (m *mockConn) Context() any {
