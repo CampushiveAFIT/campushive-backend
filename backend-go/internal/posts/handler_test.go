@@ -953,6 +953,288 @@ func TestMentions_MalformedAndUnknownTokensSkipped(t *testing.T) {
 	}
 }
 
+// ─── Username-first mention resolution ───────────────────────────────────────
+//
+// Schema-contract fixture: mirrors Kilo's coordinated Identity interface
+// (User.username TEXT NULL + case-insensitive unique index). Applied only in
+// these tests via IF NOT EXISTS, so it is a no-op once Kilo's migration
+// 20261217020000 is integrated into main. The resolver probes for the column
+// at runtime and degrades to display-name matching when it is absent.
+
+func ensureUsernameContract(t *testing.T, h *harness) {
+	t.Helper()
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "username" TEXT`); err != nil {
+		t.Fatalf("add User.username (Kilo contract): %v", err)
+	}
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`CREATE UNIQUE INDEX IF NOT EXISTS "User_username_key"
+		 ON "User"(lower("username")) WHERE "username" IS NOT NULL`); err != nil {
+		t.Fatalf("add User_username_key (Kilo contract): %v", err)
+	}
+}
+
+func setUsername(t *testing.T, h *harness, userID, username string) {
+	t.Helper()
+	if username == "" {
+		if _, err := h.db.Pool.Exec(context.Background(),
+			`UPDATE "User" SET "username" = NULL WHERE "id" = $1`, userID); err != nil {
+			t.Fatalf("clear username: %v", err)
+		}
+		return
+	}
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "username" = $2 WHERE "id" = $1`, userID, username); err != nil {
+		t.Fatalf("set username %q: %v", username, err)
+	}
+}
+
+// joinSecondMember registers a second user, joins them to uniID, and returns
+// (token, userID). The caller may further customize displayName/username.
+func joinSecondMember(t *testing.T, h *harness, prefix, uniID string) (token, userID string) {
+	t.Helper()
+	email := prefix + "-" + uuid.NewString() + "@example.com"
+	token = h.accessToken(email)
+	if s, b := h.request(http.MethodPost, "/users/me/university",
+		fmt.Sprintf(`{"universityId":%q}`, uniID), token); s != http.StatusOK {
+		t.Fatalf("join university = %d: %s", s, b)
+	}
+	return token, h.getUserID(email)
+}
+
+func TestMentions_UsernamePrecedenceOverDisplayName(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "untprec")
+	ensureUsernameContract(t, h)
+
+	// userA owns the username; userB's displayName collides with that token.
+	_, userA := joinSecondMember(t, h, "untprec-a", uniID)
+	_, userB := joinSecondMember(t, h, "untprec-b", uniID)
+	setUsername(t, h, userA, "target_user")
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "displayName" = 'target_user', "username" = NULL WHERE "id" = $1`, userB); err != nil {
+		t.Fatalf("set userB displayName: %v", err)
+	}
+
+	status, resp := h.createPost(authorToken, `{"content":"hi @target_user!","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	ms := h.postData(t, resp)["mentions"].([]any)
+	if len(ms) != 1 {
+		t.Fatalf("mentions = %v, want exactly 1", ms)
+	}
+	m0 := ms[0].(map[string]any)
+	if m0["userId"] != userA {
+		t.Errorf("mention userId = %v, want username owner %s (displayName fallback must lose)", m0["userId"], userA)
+	}
+
+	// Event carries the stable UUID of the username owner.
+	var events int
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM "DomainEvent" WHERE "type"='user.mentioned'
+		 AND "aggregateId"=$1 AND "payload"->>'userId'=$2`,
+		h.postData(t, resp)["id"], userA).Scan(&events); err != nil {
+		t.Fatalf("count events: %v", err)
+	}
+	if events != 1 {
+		t.Errorf("user.mentioned events for %s = %d, want 1", userA, events)
+	}
+}
+
+func TestMentions_UsernameCaseInsensitive(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "untcase")
+	ensureUsernameContract(t, h)
+
+	_, target := joinSecondMember(t, h, "untcase-t", uniID)
+	// Store mixed case (defensive LOWER() on our side; Kilo stores lowercase).
+	setUsername(t, h, target, "Mixed_Case_Handle")
+
+	for _, content := range []string{
+		`{"content":"yo @mixed_case_handle","visibility":"PUBLIC"}`,
+		`{"content":"yo @MIXED_CASE_HANDLE","visibility":"PUBLIC"}`,
+		`{"content":"yo @Mixed_Case_Handle","visibility":"PUBLIC"}`,
+	} {
+		status, resp := h.createPost(authorToken, content)
+		if status != http.StatusCreated {
+			t.Fatalf("create %s = %d: %s", content, status, resp)
+		}
+		ms := h.postData(t, resp)["mentions"].([]any)
+		if len(ms) != 1 || ms[0].(map[string]any)["userId"] != target {
+			t.Errorf("%s → mentions = %v, want single %s", content, ms, target)
+		}
+	}
+}
+
+func TestMentions_UsernameDashToken(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "untdash")
+	ensureUsernameContract(t, h)
+
+	_, target := joinSecondMember(t, h, "untdash-t", uniID)
+	setUsername(t, h, target, "ada-lovelace")
+
+	status, resp := h.createPost(authorToken, `{"content":"cc @ada-lovelace","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	ms := h.postData(t, resp)["mentions"].([]any)
+	if len(ms) != 1 || ms[0].(map[string]any)["userId"] != target {
+		t.Errorf("mentions = %v, want single dash-username %s", ms, target)
+	}
+}
+
+func TestMentions_UsernameDisplayFallbackWhenNoHandle(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "untfb")
+	ensureUsernameContract(t, h)
+
+	// Column exists but the user has no username → display-name fallback.
+	_, target := joinSecondMember(t, h, "untfb-t", uniID)
+	setUsername(t, h, target, "")
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "displayName" = 'Fallback Name' WHERE "id" = $1`, target); err != nil {
+		t.Fatalf("set displayName: %v", err)
+	}
+
+	status, resp := h.createPost(authorToken, `{"content":"hey @fallbackname","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	ms := h.postData(t, resp)["mentions"].([]any)
+	if len(ms) != 1 || ms[0].(map[string]any)["userId"] != target {
+		t.Errorf("mentions = %v, want single fallback %s", ms, target)
+	}
+}
+
+func TestMentions_UsernameInactiveSkipped(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "untinact")
+	ensureUsernameContract(t, h)
+
+	_, ghost := joinSecondMember(t, h, "untinact-g", uniID)
+	setUsername(t, h, ghost, "ghost_handle")
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "isActive" = false WHERE "id" = $1`, ghost); err != nil {
+		t.Fatalf("deactivate: %v", err)
+	}
+
+	status, resp := h.createPost(authorToken, `{"content":"ping @ghost_handle","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	if ms := h.postData(t, resp)["mentions"].([]any); len(ms) != 0 {
+		t.Errorf("mentions = %v, want none for inactive username owner", ms)
+	}
+	var events int
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM "DomainEvent" WHERE "type"='user.mentioned' AND "aggregateId"=$1`,
+		h.postData(t, resp)["id"]).Scan(&events); err != nil {
+		t.Fatalf("count events: %v", err)
+	}
+	if events != 0 {
+		t.Errorf("user.mentioned events = %d, want 0", events)
+	}
+}
+
+func TestMentions_UsernameAmbiguousDisplayNameSkipped(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "untamb")
+	ensureUsernameContract(t, h)
+
+	// Two users share a displayName; neither owns the token as a username.
+	_, u1 := joinSecondMember(t, h, "untamb-1", uniID)
+	_, u2 := joinSecondMember(t, h, "untamb-2", uniID)
+	setUsername(t, h, u1, "handle_one")
+	setUsername(t, h, u2, "handle_two")
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "displayName" = 'Same Name' WHERE "id" IN ($1, $2)`, u1, u2); err != nil {
+		t.Fatalf("set displayNames: %v", err)
+	}
+
+	status, resp := h.createPost(authorToken, `{"content":"hello @samename","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	if ms := h.postData(t, resp)["mentions"].([]any); len(ms) != 0 {
+		t.Errorf("mentions = %v, want none (ambiguous fallback)", ms)
+	}
+}
+
+func TestMentions_UsernameChangeReresolvesToSameUUID(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "untrename")
+	ensureUsernameContract(t, h)
+
+	_, target := joinSecondMember(t, h, "untrename-t", uniID)
+	setUsername(t, h, target, "old_handle")
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "displayName" = 'Rename Target' WHERE "id" = $1`, target); err != nil {
+		t.Fatalf("set displayName: %v", err)
+	}
+
+	// Create with the old handle → stable UUID stored.
+	status, resp := h.createPost(authorToken, `{"content":"hi @old_handle","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	postID := h.postData(t, resp)["id"].(string)
+	ms := h.postData(t, resp)["mentions"].([]any)
+	if len(ms) != 1 || ms[0].(map[string]any)["userId"] != target {
+		t.Fatalf("initial mentions = %v, want single %s", ms, target)
+	}
+	// PostMention persists the UUID, never the handle string.
+	var stored string
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT "userId" FROM "PostMention" WHERE "postId" = $1`, postID).Scan(&stored); err != nil {
+		t.Fatalf("read PostMention: %v", err)
+	}
+	if stored != target {
+		t.Errorf("PostMention.userId = %q, want UUID %q (never a handle)", stored, target)
+	}
+
+	// Rename the handle; editing the post re-resolves via the new username.
+	setUsername(t, h, target, "new_handle")
+	if s, b := h.request(http.MethodPatch, "/posts/"+postID,
+		`{"content":"hi @new_handle"}`, authorToken); s != http.StatusOK {
+		t.Fatalf("patch = %d: %s", s, b)
+	}
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT "userId" FROM "PostMention" WHERE "postId" = $1`, postID).Scan(&stored); err != nil {
+		t.Fatalf("read PostMention after rename: %v", err)
+	}
+	if stored != target {
+		t.Errorf("after rename PostMention.userId = %q, want same UUID %q", stored, target)
+	}
+
+	// The retired handle no longer resolves (displayName does not match it).
+	if s, b := h.request(http.MethodPatch, "/posts/"+postID,
+		`{"content":"hi @old_handle"}`, authorToken); s != http.StatusOK {
+		t.Fatalf("patch old = %d: %s", s, b)
+	}
+	var count int
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM "PostMention" WHERE "postId" = $1`, postID).Scan(&count); err != nil {
+		t.Fatalf("count mentions: %v", err)
+	}
+	if count != 0 {
+		t.Errorf("mentions after revert to retired handle = %d, want 0", count)
+	}
+}
+
+func TestMentions_UsernameNotInUniversitySkipped(t *testing.T) {
+	h, authorToken, _ := setupMember(t, "untotheruni")
+	ensureUsernameContract(t, h)
+
+	// A second, unrelated university with a username owner there.
+	otherUni := h.seedUniversity("Other Uni", "other-"+uuid.NewString()[:8], true)
+	_, outsider := joinSecondMember(t, h, "untotheruni-o", otherUni)
+	setUsername(t, h, outsider, "outsider_handle")
+
+	// Same token claimed by nobody in the author's university → unresolved.
+	status, resp := h.createPost(authorToken, `{"content":"hi @outsider_handle","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	if ms := h.postData(t, resp)["mentions"].([]any); len(ms) != 0 {
+		t.Errorf("mentions = %v, want none (username owner not in this university)", ms)
+	}
+}
+
 // ─── Hashtags & mentions ─────────────────────────────────────────────────────
 
 func setDisplayName(t *testing.T, h *harness, token, name string) {

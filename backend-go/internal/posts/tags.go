@@ -2,6 +2,7 @@ package posts
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -22,7 +23,10 @@ const (
 
 var (
 	hashtagPattern = regexp.MustCompile(`#([A-Za-z0-9_]{1,50})`)
-	mentionPattern = regexp.MustCompile(`@([A-Za-z0-9_]{1,64})`)
+	// Mention tokens follow Kilo's username charset (lowercase alphanumerics,
+	// underscore, dash) plus whatever the user typed; extraction lowercases
+	// before lookup, matching Kilo's lowercase-normalized storage.
+	mentionPattern = regexp.MustCompile(`@([A-Za-z0-9_-]{1,64})`)
 )
 
 // MentionView is the public projection of a resolved mention on a post.
@@ -76,10 +80,31 @@ func extractMentionTokens(content string) []string {
 	return out
 }
 
+// hasUsernameColumn reports whether User.username is present in the schema.
+// The column is owned by Kilo's Identity migration (20261217020000); it may
+// not be integrated yet, so mention resolution degrades to display-name
+// matching until it lands. See the username lookup contract in the PR notes.
+func hasUsernameColumn(ctx context.Context, tx pgx.Tx) (bool, error) {
+	var exists bool
+	err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = current_schema()
+			  AND table_name = 'User'
+			  AND column_name = 'username'
+		)`).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("probe User.username column: %w", err)
+	}
+	return exists, nil
+}
+
 // syncPostTags replaces the post's hashtag and mention links to match content.
 // Hashtag names are global; mention tokens resolve to at most one active user
-// in the post's university (exact displayName or space-stripped displayName,
-// case-insensitive). Ambiguous tokens are left unresolved.
+// in the post's university by priority: exact normalized username (when
+// User.username is available), then displayName (exact or space-stripped,
+// case-insensitive). Unresolved or ambiguous tokens are left unlinked.
+// Only stable user UUIDs are persisted in PostMention.
 func (s *Service) syncPostTags(ctx context.Context, tx pgx.Tx, postID, universityID, content string) error {
 	if _, err := tx.Exec(ctx,
 		`DELETE FROM "PostHashtag" WHERE "postId" = $1`, postID); err != nil {
@@ -110,8 +135,12 @@ func (s *Service) syncPostTags(ctx context.Context, tx pgx.Tx, postID, universit
 		}
 	}
 
+	hasUsername, err := hasUsernameColumn(ctx, tx)
+	if err != nil {
+		return err
+	}
 	for _, token := range extractMentionTokens(content) {
-		userID, _, _, ok, err := resolveMentionToken(ctx, tx, universityID, token)
+		userID, _, _, ok, err := resolveMentionToken(ctx, tx, universityID, token, hasUsername)
 		if err != nil {
 			return fmt.Errorf("resolve mention %q: %w", token, err)
 		}
@@ -129,10 +158,39 @@ func (s *Service) syncPostTags(ctx context.Context, tx pgx.Tx, postID, universit
 	return nil
 }
 
-// resolveMentionToken finds at most one active user in universityID whose
-// displayName matches token (case-insensitive), either exactly or with
-// spaces stripped. ok is false when there is no unique match.
-func resolveMentionToken(ctx context.Context, tx pgx.Tx, universityID, token string) (id string, displayName, avatarURL *string, ok bool, err error) {
+// resolveMentionToken finds at most one active user in universityID for token.
+// Priority (canonical identity contract):
+//  1. Exact normalized username match — LOWER(User.username) = token, where
+//     token is already lowercase; username is globally unique (Kilo's
+//     case-insensitive unique index), so this yields zero or one row.
+//  2. Display-name fallback — exact or space-stripped, case-insensitive;
+//     only accepted when the match is unique (ambiguous → skipped).
+//
+// Both branches are scoped to an ACTIVE membership in universityID and
+// require isActive = true. ok is false when nothing (or nothing unique)
+// matches. The returned id is always the stable User UUID.
+func resolveMentionToken(ctx context.Context, tx pgx.Tx, universityID, token string, hasUsername bool) (id string, displayName, avatarURL *string, ok bool, err error) {
+	if hasUsername {
+		var uid string
+		var dn, av *string
+		err := tx.QueryRow(ctx, `
+			SELECT u."id", u."displayName", u."avatarUrl"
+			FROM "User" u
+			JOIN "UniversityMembership" m ON m."userId" = u."id"
+				AND m."universityId" = $1 AND m."status" = 'ACTIVE'
+			WHERE u."isActive" = true
+			  AND LOWER(u."username") = $2`,
+			universityID, token).Scan(&uid, &dn, &av)
+		switch {
+		case err == nil:
+			return uid, dn, av, true, nil
+		case errors.Is(err, pgx.ErrNoRows):
+			// No username match — fall through to display-name fallback.
+		default:
+			return "", nil, nil, false, fmt.Errorf("lookup username %q: %w", token, err)
+		}
+	}
+
 	rows, err := tx.Query(ctx, `
 		SELECT u."id", u."displayName", u."avatarUrl"
 		FROM "User" u
