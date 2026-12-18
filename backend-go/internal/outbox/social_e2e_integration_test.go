@@ -141,6 +141,100 @@ func TestPostCreateMentionEventFlowsThroughOutboxToNotification(t *testing.T) {
 	}
 }
 
+func TestUsernameMentionEventFlowsThroughOutboxToUsernameOwner(t *testing.T) {
+	testutil.SkipIfNoDatabase(t)
+	testutil.ResetDatabase(t)
+	db := testutil.OpenDB(t)
+	ctx := context.Background()
+	// Mirror Kilo's Identity schema contract in this disposable test database:
+	// nullable username plus a case-insensitive unique index.
+	if _, err := db.Pool.Exec(ctx, `ALTER TABLE "User" ADD COLUMN "username" TEXT`); err != nil {
+		t.Fatalf("add User.username: %v", err)
+	}
+	if _, err := db.Pool.Exec(ctx, `CREATE UNIQUE INDEX "User_username_key" ON "User" (lower("username")) WHERE "username" IS NOT NULL`); err != nil {
+		t.Fatalf("create username uniqueness index: %v", err)
+	}
+
+	universityID := uuid.NewString()
+	authorID := uuid.NewString()
+	usernameOwnerID := uuid.NewString()
+	displayNameCollisionID := uuid.NewString()
+	seedSocialUser(t, db, authorID, uuid.NewString()+"@example.test", "Amina", universityID)
+	seedSocialUser(t, db, usernameOwnerID, uuid.NewString()+"@example.test", "Ada Lovelace Owner", universityID)
+	seedSocialUser(t, db, displayNameCollisionID, uuid.NewString()+"@example.test", "Ada-Lovelace", universityID)
+	if _, err := db.Pool.Exec(ctx, `UPDATE "User" SET "username"='ada-lovelace' WHERE "id"=$1`, usernameOwnerID); err != nil {
+		t.Fatalf("set username owner handle: %v", err)
+	}
+
+	post, err := posts.NewService(db).Create(ctx, authorID, posts.CreatePostRequest{
+		Content:    "hi @ADA-Lovelace",
+		Visibility: "UNIVERSITY",
+	})
+	if err != nil {
+		t.Fatalf("create username mention post: %v", err)
+	}
+
+	var eventID, payload, actorID string
+	if err := db.Pool.QueryRow(ctx, `
+		SELECT "id", "payload"::text, "actorId"
+		FROM "DomainEvent"
+		WHERE "type"='user.mentioned' AND "aggregateId"=$1`, post.ID,
+	).Scan(&eventID, &payload, &actorID); err != nil {
+		t.Fatalf("load producer user.mentioned event: %v", err)
+	}
+	var mention struct {
+		PostID string `json:"postId"`
+		UserID string `json:"userId"`
+	}
+	if err := json.Unmarshal([]byte(payload), &mention); err != nil {
+		t.Fatalf("decode mention payload: %v", err)
+	}
+	if mention.PostID != post.ID || mention.UserID != usernameOwnerID || actorID != authorID {
+		t.Fatalf("producer event = post %q user %q actor %q; want %q %q %q", mention.PostID, mention.UserID, actorID, post.ID, usernameOwnerID, authorID)
+	}
+
+	emitter := &recordingEmitter{}
+	pusher := &recordingPusher{}
+	processor := NewProcessor(db, emitter, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), pusher)
+	now := time.Now().UTC().Add(time.Hour)
+	processor.SetClock(func() time.Time { return now })
+	if processed, err := processor.ProcessBatch(ctx, 10); err != nil || processed == 0 {
+		t.Fatalf("process producer event %s: processed=%d err=%v", eventID, processed, err)
+	}
+
+	var ownerCount, collisionCount, allMentionCount int
+	if err := db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM "Notification" WHERE "type"='MENTION' AND "recipientId"=$1`, usernameOwnerID).Scan(&ownerCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM "Notification" WHERE "type"='MENTION' AND "recipientId"=$1`, displayNameCollisionID).Scan(&collisionCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM "Notification" WHERE "type"='MENTION' AND "data"->>'postId'=$1`, post.ID).Scan(&allMentionCount); err != nil {
+		t.Fatal(err)
+	}
+	if ownerCount != 1 || collisionCount != 0 || allMentionCount != 1 {
+		t.Fatalf("mention notifications: owner=%d display-name collision=%d total=%d; want 1,0,1", ownerCount, collisionCount, allMentionCount)
+	}
+	var intentCount int
+	if err := db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM "DomainEvent" WHERE "type" IN ('notification.realtime','notification.push') AND "payload"->>'recipientId'=$1`, usernameOwnerID).Scan(&intentCount); err != nil {
+		t.Fatal(err)
+	}
+	if intentCount != 2 {
+		t.Fatalf("delivery intents=%d; want realtime and push intents", intentCount)
+	}
+
+	// Drain both durable intents through the real processor. The final adapters
+	// only record delivery; producer resolution, event handling, and persistence
+	// above all use their production implementations.
+	now = now.Add(time.Second)
+	if processed, err := processor.ProcessBatch(ctx, 10); err != nil || processed != 2 {
+		t.Fatalf("process delivery intents: processed=%d err=%v; want 2,nil", processed, err)
+	}
+	if emitter.calls != 1 || len(pusher.calls) != 1 || emitter.userIDs[0] != usernameOwnerID || pusher.calls[0] != usernameOwnerID {
+		t.Fatalf("delivery recipients: realtime=%v push=%v; want only username owner %s", emitter.userIDs, pusher.calls, usernameOwnerID)
+	}
+}
+
 func seedSocialUser(t *testing.T, db *database.DB, userID, email, name, universityID string) {
 	t.Helper()
 	ctx := context.Background()
