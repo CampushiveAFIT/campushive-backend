@@ -60,6 +60,14 @@ func WithMediaPublicBase(base string) Option {
 	}
 }
 
+func WithMediaSigningSecret(secret string) Option {
+	return func(s *Service) {
+		if strings.TrimSpace(secret) != "" {
+			s.mediaSigningSecret = secret
+		}
+	}
+}
+
 func WithMediaCleanupRetention(retention time.Duration) Option {
 	return func(s *Service) {
 		s.cleanupRetention = retention
@@ -67,18 +75,20 @@ func WithMediaCleanupRetention(retention time.Duration) Option {
 }
 
 type Service struct {
-	db               *database.DB
-	now              func() time.Time
-	mediaBase        string
-	cleanupRetention time.Duration
+	db                 *database.DB
+	now                func() time.Time
+	mediaBase          string
+	mediaSigningSecret string
+	cleanupRetention   time.Duration
 }
 
 func NewService(db *database.DB, opts ...Option) *Service {
 	s := &Service{
-		db:               db,
-		now:              time.Now,
-		mediaBase:        "http://localhost:3000/api/v1/media-files",
-		cleanupRetention: 24 * time.Hour,
+		db:                 db,
+		now:                time.Now,
+		mediaBase:          "http://localhost:3000/api/v1/media-files",
+		mediaSigningSecret: media.DevelopmentSigningSecret,
+		cleanupRetention:   24 * time.Hour,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -90,6 +100,10 @@ func NewService(db *database.DB, opts ...Option) *Service {
 
 func (s *Service) mediaURL(key string) string {
 	return strings.TrimRight(s.mediaBase, "/") + "/" + key
+}
+
+func (s *Service) mediaURLConfig() MediaURLConfig {
+	return MediaURLConfig{BaseURL: s.mediaBase, SigningSecret: s.mediaSigningSecret}
 }
 
 // ------------------------------------------------------------------ helpers
@@ -301,7 +315,7 @@ func (s *Service) Create(ctx context.Context, authorID string, req CreatePostReq
 		return PostView{}, err
 	}
 	views := []PostView{toPostView(created, false, false, vctx)}
-	if err := decorateWithTagsAndMedia(ctx, s.db, views); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, s.db, views, s.mediaURLConfig()); err != nil {
 		return PostView{}, err
 	}
 	return views[0], nil
@@ -379,7 +393,7 @@ func (s *Service) Detail(ctx context.Context, viewerID, postID string) (PostView
 		return PostView{}, err
 	}
 	views := []PostView{toPostView(p, liked, bookmarked, vctx)}
-	if err := decorateWithTagsAndMedia(ctx, s.db, views); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, s.db, views, s.mediaURLConfig()); err != nil {
 		return PostView{}, err
 	}
 	return views[0], nil
@@ -420,7 +434,7 @@ func (s *Service) Update(ctx context.Context, viewerID, postID string, req Updat
 			return PostView{}, err
 		}
 		views := []PostView{toPostView(p, liked, bookmarked, vctx)}
-		if err := decorateWithTagsAndMedia(ctx, s.db, views); err != nil {
+		if err := decorateWithTagsAndMedia(ctx, s.db, views, s.mediaURLConfig()); err != nil {
 			return PostView{}, err
 		}
 		return views[0], nil
@@ -478,7 +492,7 @@ func (s *Service) Update(ctx context.Context, viewerID, postID string, req Updat
 		return PostView{}, err
 	}
 	views := []PostView{toPostView(updated, liked, bookmarked, vctx)}
-	if err := decorateWithTagsAndMedia(ctx, s.db, views); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, s.db, views, s.mediaURLConfig()); err != nil {
 		return PostView{}, err
 	}
 	return views[0], nil
@@ -661,7 +675,7 @@ func (s *Service) pagedPosts(ctx context.Context, viewerID string, vctx ViewerCo
 	for _, p := range paged.Items {
 		items = append(items, toPostView(p, liked[p.ID], bookmarked[p.ID], vctx))
 	}
-	if err := decorateWithTagsAndMedia(ctx, s.db, items); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, s.db, items, s.mediaURLConfig()); err != nil {
 		return httpx.PageResult[PostView]{}, err
 	}
 	return httpx.PageResult[PostView]{Items: items, NextCursor: paged.NextCursor}, nil
@@ -716,7 +730,7 @@ func (s *Service) pagedPostsOwn(ctx context.Context, authorID string, vctx Viewe
 	for _, p := range paged.Items {
 		items = append(items, toPostView(p, liked[p.ID], bookmarked[p.ID], vctx))
 	}
-	if err := decorateWithTagsAndMedia(ctx, s.db, items); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, s.db, items, s.mediaURLConfig()); err != nil {
 		return httpx.PageResult[PostView]{}, err
 	}
 	return httpx.PageResult[PostView]{Items: items, NextCursor: paged.NextCursor}, nil
@@ -1108,7 +1122,7 @@ func (s *Service) DeleteComment(ctx context.Context, viewerID, commentID string)
 // SearchVisiblePosts returns up to limit non-deleted posts whose content
 // matches q (case-insensitive substring), filtered by vctx visibility and
 // blocks, with likedByMe populated for vctx.UserID. Used by the search API.
-func SearchVisiblePosts(ctx context.Context, db *database.DB, vctx ViewerContext, q string, limit int) ([]PostView, error) {
+func SearchVisiblePosts(ctx context.Context, db *database.DB, vctx ViewerContext, q string, limit int, mediaConfigs ...MediaURLConfig) ([]PostView, error) {
 	rows, err := db.Pool.Query(ctx, `
 		SELECT `+postColumns+`
 		`+postJoins+`
@@ -1157,7 +1171,7 @@ func SearchVisiblePosts(ctx context.Context, db *database.DB, vctx ViewerContext
 	for _, p := range matched {
 		out = append(out, toPostView(p, liked[p.ID], bookmarked[p.ID], vctx))
 	}
-	if err := decorateWithTagsAndMedia(ctx, db, out); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, db, out, mediaConfigs...); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -1340,7 +1354,7 @@ func (s *Service) ListBookmarks(ctx context.Context, viewerID string, page httpx
 		}
 		items = append(items, toPostView(p, liked[p.ID], true, vctx))
 	}
-	if err := decorateWithTagsAndMedia(ctx, s.db, items); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, s.db, items, s.mediaURLConfig()); err != nil {
 		return httpx.PageResult[PostView]{}, err
 	}
 

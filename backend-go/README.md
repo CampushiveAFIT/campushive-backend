@@ -38,7 +38,7 @@ Every variable is read from the environment; `.env` is loaded when present. See
 | `EMAIL_FROM`, `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_USER`, `EMAIL_PASSWORD` | | SMTP delivery |
 | `MEDIA_STORAGE_DRIVER` | `local` | `local` or `s3` (S3-compatible) |
 | `MEDIA_LOCAL_DIR` | `var/media` | persistent directory for local media |
-| `MEDIA_SIGNING_SECRET` | dev fallback | required in production; HMAC key for local signed upload URLs |
+| `MEDIA_SIGNING_SECRET` | dev fallback | required in production; HMAC key for signed upload and restricted-media URLs |
 | `MEDIA_PUBLIC_BASE_URL` | `http://localhost:<PORT>/api/v1/media-files` | canonical public URL prefix |
 | `MEDIA_UPLOAD_TTL_SEC` | `600` | upload grant lifetime |
 | `MEDIA_MAX_AVATAR_BYTES` | `5242880` | avatar upload limit |
@@ -48,7 +48,7 @@ Every variable is read from the environment; `.env` is loaded when present. See
 | `MEDIA_MAX_DIMENSION` | `8192` | decoded image width/height cap |
 | `MEDIA_CLEANUP_RETENTION_SEC` | `86400` | delay before deleted objects are purged |
 | `MEDIA_SWEEP_INTERVAL_SEC` | `60` | expiry/orphan cleanup cadence |
-| `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_FORCE_PATH_STYLE` | | required when `MEDIA_STORAGE_DRIVER=s3`; bucket can remain private |
+| `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_FORCE_PATH_STYLE` | | required when `MEDIA_STORAGE_DRIVER=s3`; production endpoint must use HTTPS and bucket can remain private |
 
 ## Commands
 
@@ -96,7 +96,7 @@ for processing to reach `READY`:
 | `GET /api/v1/media/uploads/{id}` | poll upload/processing status |
 | `DELETE /api/v1/media/uploads/{id}` | delete an unused upload |
 | `PUT /api/v1/media-storage/{key}` | local-driver signed upload URL (S3 uses a presigned S3 URL) |
-| `GET /api/v1/media-files/{key}` | public serving of normalized outputs and thumbnails |
+| `GET /api/v1/media-files/{key}` | serves public media or validates a short-lived URL for restricted media |
 
 Attach a `READY` avatar with `PATCH /api/v1/users/me` using `avatarMediaId` (or
 `null` to clear it). Attach post images/videos through the existing `media`
@@ -117,8 +117,13 @@ Security and lifecycle model:
 - Images are decoded with pixel caps, metadata/EXIF stripped, and re-encoded as
   bounded JPEG outputs plus thumbnails. Videos retain their uploaded format
   (MP4/MOV metadata is parsed when available); there is no transcoding.
-- Public files are only served for `READY`, non-purged outputs/thumbnails.
-  Published outputs use immutable cache headers and `nosniff`.
+- Avatar and public-post media remain publicly retrievable. Media attached only
+  to non-public posts is returned with a five-minute HMAC-signed URL; invalid,
+  expired, or unsigned requests receive the same not-found response and private
+  responses use `Cache-Control: private, no-store`.
+- Files are served only for `READY`, non-purged outputs/thumbnails. Public
+  outputs use a 60-second cache lifetime and `nosniff` to limit stale access
+  after a post's visibility is tightened.
 - Replacing an avatar, removing post media, or deleting a post schedules the
   old media for deletion. A background sweep expires stale grants, fails stale
   processing jobs, and purges scheduled objects after
@@ -127,8 +132,9 @@ Security and lifecycle model:
   allowed up to the largest configured media limit.
 - In local mode `MEDIA_LOCAL_DIR` must be persistent and shared by all API
   instances; in production also set a strong `MEDIA_SIGNING_SECRET`. In S3 mode
-  provide the bucket credentials and set `MEDIA_PUBLIC_BASE_URL` to the public
-  API media prefix.
+  provide the bucket credentials, set `S3_ENDPOINT` to an HTTPS origin, and set
+  `MEDIA_PUBLIC_BASE_URL` to the public API media prefix. HTTP S3 endpoints are
+  rejected in production but remain available for local development.
 
 ## Schema parity
 
@@ -226,7 +232,7 @@ internal/validate   request validation utilities
 | `POST /api/v1/users/me/avatar-upload`, `/complete`, `GET`/`DELETE .../{id}` | avatar upload lifecycle |
 | `POST /api/v1/media/uploads`, `/complete`, `GET`/`DELETE .../{id}` | post media upload lifecycle |
 | `PUT /api/v1/media-storage/{key}` | signed local upload grant target |
-| `GET /api/v1/media-files/{key}` | public normalized media/thumbnail serving |
+| `GET /api/v1/media-files/{key}` | public media or short-lived signed restricted media |
 
 Every Slice 2 route is protected by the access-token guard and applies the
 same visibility rules as the NestJS reference (`post.visibility`, community and

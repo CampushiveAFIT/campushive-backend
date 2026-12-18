@@ -50,6 +50,7 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	graphHandler := graph.NewHandler(deps.DB)
 	postsHandler := posts.NewHandler(deps.DB,
 		posts.WithMediaPublicBase(mediaService.PublicBaseURL()),
+		posts.WithMediaSigningSecret(mediaService.Config().SigningSecret),
 		posts.WithMediaCleanupRetention(time.Duration(mediaService.Config().CleanupRetentionSec)*time.Second),
 	)
 	pushService := push.NewService(deps.DB, deps.Config.WebPush, deps.Logger)
@@ -58,7 +59,10 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	msgHandler := messaging.NewHandler(deps.DB, deps.Limiter)
 	eventsHandler := events.NewHandler(deps.DB)
 	feedHandler := feed.NewHandler(deps.DB)
-	searchHandler := search.NewHandler(deps.DB)
+	searchHandler := search.NewHandler(deps.DB, posts.MediaURLConfig{
+		BaseURL:       mediaService.PublicBaseURL(),
+		SigningSecret: mediaService.Config().SigningSecret,
+	})
 	var userSocketDisconnector moderation.UserSocketDisconnector
 	if candidate, ok := deps.Realtime.(moderation.UserSocketDisconnector); ok {
 		userSocketDisconnector = candidate

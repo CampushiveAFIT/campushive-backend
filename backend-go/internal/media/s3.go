@@ -29,11 +29,18 @@ func NewS3(cfg config.S3Cfg) (*S3, error) {
 	host := endpoint
 	if strings.Contains(endpoint, "://") {
 		parsed, err := url.Parse(endpoint)
-		if err != nil || parsed.Host == "" {
-			return nil, fmt.Errorf("invalid S3_ENDPOINT: %w", err)
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") ||
+			parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" ||
+			(parsed.Path != "" && parsed.Path != "/") {
+			return nil, fmt.Errorf("invalid S3_ENDPOINT")
+		}
+		if cfg.RequireTLS && parsed.Scheme != "https" {
+			return nil, fmt.Errorf("S3_ENDPOINT must use HTTPS in production")
 		}
 		host = parsed.Host
 		secure = parsed.Scheme == "https"
+	} else if cfg.RequireTLS {
+		return nil, fmt.Errorf("S3_ENDPOINT must use an explicit HTTPS URL in production")
 	}
 	lookup := minio.BucketLookupAuto
 	if cfg.ForcePathStyle {

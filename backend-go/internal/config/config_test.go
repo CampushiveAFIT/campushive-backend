@@ -231,3 +231,27 @@ func TestLoadMediaValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestProductionS3RequiresHTTPS(t *testing.T) {
+	env := baseEnv()
+	env["NODE_ENV"] = "production"
+	env["REDIS_URL"] = "redis://127.0.0.1:6379/0"
+	env["MEDIA_SIGNING_SECRET"] = "media-signing-secret"
+	env["MEDIA_STORAGE_DRIVER"] = "s3"
+	env["S3_ENDPOINT"] = "http://s3.example.test"
+	env["S3_BUCKET"] = "media"
+	env["S3_ACCESS_KEY"] = "access"
+	env["S3_SECRET_KEY"] = "secret"
+	if _, err := LoadFrom(getenvFrom(env)); err == nil {
+		t.Fatal("expected production HTTP S3 endpoint to be rejected")
+	}
+
+	env["S3_ENDPOINT"] = "https://s3.example.test"
+	cfg, err := LoadFrom(getenvFrom(env))
+	if err != nil {
+		t.Fatalf("LoadFrom HTTPS endpoint: %v", err)
+	}
+	if !cfg.Media.S3.RequireTLS {
+		t.Fatal("production S3 config must require TLS")
+	}
+}

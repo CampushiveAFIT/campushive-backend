@@ -412,19 +412,27 @@ func (s *Service) view(asset Asset) UploadView {
 	}
 	if asset.Status == "READY" {
 		if asset.OutputKey != nil {
-			view.URL = s.PublicURL(*asset.OutputKey)
+			view.URL = s.assetURL(asset, *asset.OutputKey)
 		}
 		if asset.ThumbnailKey != nil {
-			view.ThumbnailURL = s.PublicURL(*asset.ThumbnailKey)
+			view.ThumbnailURL = s.assetURL(asset, *asset.ThumbnailKey)
 		}
 	}
 	return view
+}
+
+func (s *Service) assetURL(asset Asset, key string) string {
+	if asset.Purpose == PurposeAvatar {
+		return s.PublicURL(key)
+	}
+	return SignedURL(s.publicBase, key, s.cfg.SigningSecret, s.now().Add(SignedURLTTL))
 }
 
 type PublicFile struct {
 	Key         string
 	ContentType string
 	Size        int64
+	Public      bool
 }
 
 func (s *Service) PublicFile(ctx context.Context, key string) (PublicFile, error) {
@@ -433,22 +441,29 @@ func (s *Service) PublicFile(ctx context.Context, key string) (PublicFile, error
 	}
 	var contentType string
 	var size int64
+	var public bool
 	err := s.db.Pool.QueryRow(ctx, `
 		SELECT CASE
 		         WHEN "thumbnailKey" = $1 OR ("outputKey" = $1 AND "purpose" <> 'POST_VIDEO') THEN 'image/jpeg'
 		         ELSE COALESCE("contentType", 'application/octet-stream')
 		       END,
-		       "sizeBytes"
-		FROM "MediaAsset"
-		WHERE ("outputKey" = $1 OR "thumbnailKey" = $1) AND "status" = 'READY' AND "purgedAt" IS NULL
-		LIMIT 1`, key).Scan(&contentType, &size)
+		       a."sizeBytes",
+		       a."purpose" = 'AVATAR' OR EXISTS (
+		         SELECT 1
+		         FROM "PostMedia" pm
+		         JOIN "Post" p ON p."id" = pm."postId"
+		         WHERE pm."mediaId" = a."id" AND p."visibility" = 'PUBLIC' AND p."deletedAt" IS NULL
+		       )
+		FROM "MediaAsset" a
+		WHERE (a."outputKey" = $1 OR a."thumbnailKey" = $1) AND a."status" = 'READY' AND a."purgedAt" IS NULL
+		LIMIT 1`, key).Scan(&contentType, &size, &public)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return PublicFile{}, httpx.NewError(http.StatusNotFound, httpx.CodeNotFound, "Media not found.")
 	}
 	if err != nil {
 		return PublicFile{}, fmt.Errorf("load public media: %w", err)
 	}
-	return PublicFile{Key: key, ContentType: contentType, Size: size}, nil
+	return PublicFile{Key: key, ContentType: contentType, Size: size, Public: public}, nil
 }
 
 func (s *Service) Storage() Storage {

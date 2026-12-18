@@ -222,6 +222,16 @@ func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
+	if !file.Public && !VerifySignedURL(
+		key,
+		r.URL.Query().Get(signedURLExpiryParam),
+		r.URL.Query().Get(signedURLSignatureParam),
+		h.service.Config().SigningSecret,
+		time.Now(),
+	) {
+		httpx.WriteError(w, httpx.NewError(http.StatusNotFound, httpx.CodeNotFound, "Media not found."))
+		return
+	}
 	storage := h.service.Storage()
 	if storage == nil {
 		httpx.WriteError(w, httpx.Internal(errors.New("media storage is not configured")))
@@ -248,7 +258,11 @@ func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = reader.Close() }()
 	w.Header().Set("Content-Type", file.ContentType)
 	w.Header().Set("Content-Length", strconv.FormatInt(objectInfo.Size, 10))
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	if file.Public {
+		w.Header().Set("Cache-Control", "public, max-age=60")
+	} else {
+		w.Header().Set("Cache-Control", "private, no-store")
+	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cross-Origin-Resource-Policy", "cross-origin")
 	w.WriteHeader(http.StatusOK)

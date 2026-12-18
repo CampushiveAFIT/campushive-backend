@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -59,6 +60,7 @@ type S3Cfg struct {
 	AccessKey      string
 	SecretKey      string
 	ForcePathStyle bool
+	RequireTLS     bool
 }
 
 type MediaCfg struct {
@@ -240,6 +242,7 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 			AccessKey:      strings.TrimSpace(getenv("S3_ACCESS_KEY")),
 			SecretKey:      strings.TrimSpace(getenv("S3_SECRET_KEY")),
 			ForcePathStyle: parseBoolDefault(getenv("S3_FORCE_PATH_STYLE"), true),
+			RequireTLS:     strings.EqualFold(cfg.NodeEnv, "production"),
 		},
 	}
 	if err := cfg.Validate(); err != nil {
@@ -291,6 +294,14 @@ func (c Config) Validate() error {
 	case "s3":
 		if c.Media.S3.Endpoint == "" || c.Media.S3.Bucket == "" || c.Media.S3.AccessKey == "" || c.Media.S3.SecretKey == "" {
 			return fmt.Errorf("S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY and S3_SECRET_KEY are required when MEDIA_STORAGE_DRIVER=s3")
+		}
+		if c.IsProduction() {
+			endpoint, err := url.Parse(c.Media.S3.Endpoint)
+			if err != nil || endpoint.Scheme != "https" || endpoint.Host == "" ||
+				endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" ||
+				(endpoint.Path != "" && endpoint.Path != "/") {
+				return fmt.Errorf("S3_ENDPOINT must be an HTTPS origin in production")
+			}
 		}
 	default:
 		return fmt.Errorf("MEDIA_STORAGE_DRIVER must be local or s3, got %q", c.Media.Driver)

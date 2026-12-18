@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -176,7 +177,8 @@ func TestMediaHTTPAvatarAndPostImageFlow(t *testing.T) {
 	if publicResponse.ContentLength != int64(len(publicBody)) || publicResponse.Header.Get("Content-Length") == "" {
 		t.Fatalf("public output Content-Length header=%q actual=%d", publicResponse.Header.Get("Content-Length"), len(publicBody))
 	}
-	if publicResponse.Header.Get("X-Content-Type-Options") != "nosniff" || publicResponse.Header.Get("Cache-Control") == "" {
+	if publicResponse.Header.Get("X-Content-Type-Options") != "nosniff" ||
+		publicResponse.Header.Get("Cache-Control") != "public, max-age=60" {
 		t.Fatalf("public output security headers = %v", publicResponse.Header)
 	}
 
@@ -316,6 +318,35 @@ func TestMediaHTTPAvatarAndPostImageFlow(t *testing.T) {
 		!strings.HasPrefix(attachment.URL, "http://cdn.test/api/v1/media-files/") {
 		t.Fatalf("created post attachment = %+v", attachment)
 	}
+	publicPostURL, err := url.Parse(attachment.URL)
+	if err != nil {
+		t.Fatalf("parse public post media URL: %v", err)
+	}
+	publicPostResponse, err := http.Get(httpServer.URL + publicPostURL.Path)
+	if err != nil {
+		t.Fatalf("GET public post media: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, publicPostResponse.Body)
+	_ = publicPostResponse.Body.Close()
+	if publicPostResponse.StatusCode != http.StatusOK ||
+		publicPostResponse.Header.Get("Cache-Control") != "public, max-age=60" {
+		t.Fatalf("public post media status=%d headers=%v", publicPostResponse.StatusCode, publicPostResponse.Header)
+	}
+	response, payload = doJSON(http.MethodPatch, "/api/v1/posts/"+postResponse.ID, accessToken, map[string]any{
+		"visibility": "FOLLOWERS",
+	})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("tighten post visibility status = %d body=%s", response.StatusCode, payload)
+	}
+	restrictedResponse, err := http.Get(httpServer.URL + publicPostURL.Path)
+	if err != nil {
+		t.Fatalf("GET formerly public media after visibility change: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, restrictedResponse.Body)
+	_ = restrictedResponse.Body.Close()
+	if restrictedResponse.StatusCode != http.StatusNotFound {
+		t.Fatalf("formerly public media status = %d, want 404", restrictedResponse.StatusCode)
+	}
 	response, payload = doJSON(http.MethodPost, "/api/v1/posts", accessToken, map[string]any{
 		"content": "reuse media", "visibility": "PUBLIC",
 		"media": []map[string]any{{"mediaId": validGrant.UploadID}},
@@ -333,5 +364,77 @@ func TestMediaHTTPAvatarAndPostImageFlow(t *testing.T) {
 	}
 	if postMediaStatus != "DELETED" {
 		t.Fatalf("media status after post delete = %q, want DELETED", postMediaStatus)
+	}
+
+	privateView := env.readyUpload(userID, "POST_IMAGE", "image/png", imageBytes(t, 40, 24))
+	response, payload = doJSON(http.MethodPost, "/api/v1/posts", accessToken, map[string]any{
+		"content": "private media", "visibility": "FOLLOWERS",
+		"media": []map[string]any{{"mediaId": privateView.ID}},
+	})
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("create private-media post status = %d body=%s", response.StatusCode, payload)
+	}
+	var privatePost struct {
+		Media []struct {
+			URL string `json:"url"`
+		} `json:"media"`
+	}
+	if err := json.Unmarshal(decodeData(payload).Data, &privatePost); err != nil {
+		t.Fatalf("decode private post: %v", err)
+	}
+	if len(privatePost.Media) != 1 {
+		t.Fatalf("private post media = %+v", privatePost.Media)
+	}
+	signedURL, err := url.Parse(privatePost.Media[0].URL)
+	if err != nil {
+		t.Fatalf("parse private media URL: %v", err)
+	}
+	if signedURL.Query().Get("expires") == "" || signedURL.Query().Get("signature") == "" {
+		t.Fatalf("private media URL is not signed: %q", privatePost.Media[0].URL)
+	}
+	localURL := httpServer.URL + signedURL.Path + "?" + signedURL.RawQuery
+	signedResponse, err := http.Get(localURL)
+	if err != nil {
+		t.Fatalf("GET signed private media: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, signedResponse.Body)
+	_ = signedResponse.Body.Close()
+	if signedResponse.StatusCode != http.StatusOK ||
+		signedResponse.Header.Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("signed private media status=%d headers=%v", signedResponse.StatusCode, signedResponse.Header)
+	}
+
+	unsignedResponse, err := http.Get(httpServer.URL + signedURL.Path)
+	if err != nil {
+		t.Fatalf("GET unsigned private media: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, unsignedResponse.Body)
+	_ = unsignedResponse.Body.Close()
+	if unsignedResponse.StatusCode != http.StatusNotFound {
+		t.Fatalf("unsigned private media status = %d, want 404", unsignedResponse.StatusCode)
+	}
+
+	tamperedQuery := signedURL.Query()
+	tamperedQuery.Set("signature", "invalid")
+	tamperedResponse, err := http.Get(httpServer.URL + signedURL.Path + "?" + tamperedQuery.Encode())
+	if err != nil {
+		t.Fatalf("GET tampered private media: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, tamperedResponse.Body)
+	_ = tamperedResponse.Body.Close()
+	if tamperedResponse.StatusCode != http.StatusNotFound {
+		t.Fatalf("tampered private media status = %d, want 404", tamperedResponse.StatusCode)
+	}
+
+	expiredQuery := signedURL.Query()
+	expiredQuery.Set("expires", "1")
+	expiredResponse, err := http.Get(httpServer.URL + signedURL.Path + "?" + expiredQuery.Encode())
+	if err != nil {
+		t.Fatalf("GET expired private media: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, expiredResponse.Body)
+	_ = expiredResponse.Body.Close()
+	if expiredResponse.StatusCode != http.StatusNotFound {
+		t.Fatalf("expired private media status = %d, want 404", expiredResponse.StatusCode)
 	}
 }

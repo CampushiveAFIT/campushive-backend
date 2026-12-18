@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"strings"
+	"time"
 
 	"campus-hive/backend-go/internal/config"
 
@@ -19,9 +20,11 @@ import (
 )
 
 const (
-	PurposeAvatar    = "AVATAR"
-	PurposePostImage = "POST_IMAGE"
-	PurposePostVideo = "POST_VIDEO"
+	PurposeAvatar            = "AVATAR"
+	PurposePostImage         = "POST_IMAGE"
+	PurposePostVideo         = "POST_VIDEO"
+	SignedURLTTL             = 5 * time.Minute
+	DevelopmentSigningSecret = "campus-hive-media-development-secret"
 )
 
 const (
@@ -41,7 +44,7 @@ func NormalizeSettings(cfg config.MediaCfg) config.MediaCfg {
 		cfg.LocalDir = config.DefaultMediaLocalDir
 	}
 	if cfg.SigningSecret == "" {
-		cfg.SigningSecret = "campus-hive-media-development-secret"
+		cfg.SigningSecret = DevelopmentSigningSecret
 	}
 	if cfg.UploadTTLSec <= 0 {
 		cfg.UploadTTLSec = config.DefaultMediaUploadTTLSec

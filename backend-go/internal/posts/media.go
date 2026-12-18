@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"campus-hive/backend-go/internal/database"
 	"campus-hive/backend-go/internal/httpx"
@@ -48,6 +49,11 @@ type MediaInput struct {
 	Type    string  `json:"type,omitempty"`
 	Width   *int    `json:"width,omitempty"`
 	Height  *int    `json:"height,omitempty"`
+}
+
+type MediaURLConfig struct {
+	BaseURL       string
+	SigningSecret string
 }
 
 func ParseMediaInput(raw json.RawMessage) ([]MediaInput, error) {
@@ -268,14 +274,15 @@ func (s *Service) syncPostMedia(ctx context.Context, tx pgx.Tx, postID, authorID
 	return nil
 }
 
-func mediaForPosts(ctx context.Context, db *database.DB, postIDs []string) (map[string][]MediaAttachmentView, error) {
+func mediaForPosts(ctx context.Context, db *database.DB, postIDs []string, urlConfig MediaURLConfig, privatePosts map[string]bool) (map[string][]MediaAttachmentView, error) {
 	out := make(map[string][]MediaAttachmentView, len(postIDs))
 	if len(postIDs) == 0 {
 		return out, nil
 	}
 	rows, err := db.Pool.Query(ctx, `
-		SELECT pm."postId", pm."id", pm."url", pm."type", pm."sortOrder", pm."width", pm."height", pm."mediaId"
+		SELECT pm."postId", pm."id", pm."url", pm."type", pm."sortOrder", pm."width", pm."height", pm."mediaId", a."outputKey"
 		FROM "PostMedia" pm
+		LEFT JOIN "MediaAsset" a ON a."id" = pm."mediaId"
 		WHERE pm."postId" = ANY($1)
 		ORDER BY pm."postId", pm."sortOrder" ASC, pm."id" ASC`, postIDs)
 	if err != nil {
@@ -286,9 +293,12 @@ func mediaForPosts(ctx context.Context, db *database.DB, postIDs []string) (map[
 		var pid, id, url, typ string
 		var sortOrder int
 		var width, height *int
-		var mediaID *string
-		if err := rows.Scan(&pid, &id, &url, &typ, &sortOrder, &width, &height, &mediaID); err != nil {
+		var mediaID, outputKey *string
+		if err := rows.Scan(&pid, &id, &url, &typ, &sortOrder, &width, &height, &mediaID, &outputKey); err != nil {
 			return nil, fmt.Errorf("scan media: %w", err)
+		}
+		if privatePosts[pid] && mediaID != nil && outputKey != nil && urlConfig.SigningSecret != "" {
+			url = media.SignedURL(urlConfig.BaseURL, *outputKey, urlConfig.SigningSecret, time.Now().Add(media.SignedURLTTL))
 		}
 		out[pid] = append(out[pid], MediaAttachmentView{
 			ID:        id,
@@ -303,15 +313,21 @@ func mediaForPosts(ctx context.Context, db *database.DB, postIDs []string) (map[
 	return out, rows.Err()
 }
 
-func DecorateMedia(ctx context.Context, db *database.DB, items []PostView) error {
+func DecorateMedia(ctx context.Context, db *database.DB, items []PostView, configs ...MediaURLConfig) error {
 	if len(items) == 0 {
 		return nil
 	}
+	var urlConfig MediaURLConfig
+	if len(configs) > 0 {
+		urlConfig = configs[0]
+	}
 	ids := make([]string, 0, len(items))
+	privatePosts := make(map[string]bool, len(items))
 	for _, it := range items {
 		ids = append(ids, it.ID)
+		privatePosts[it.ID] = it.Visibility != "PUBLIC"
 	}
-	byPost, err := mediaForPosts(ctx, db, ids)
+	byPost, err := mediaForPosts(ctx, db, ids, urlConfig, privatePosts)
 	if err != nil {
 		return err
 	}
@@ -325,9 +341,9 @@ func DecorateMedia(ctx context.Context, db *database.DB, items []PostView) error
 	return nil
 }
 
-func decorateWithTagsAndMedia(ctx context.Context, db *database.DB, items []PostView) error {
+func decorateWithTagsAndMedia(ctx context.Context, db *database.DB, items []PostView, configs ...MediaURLConfig) error {
 	if err := DecorateTags(ctx, db, items); err != nil {
 		return err
 	}
-	return DecorateMedia(ctx, db, items)
+	return DecorateMedia(ctx, db, items, configs...)
 }

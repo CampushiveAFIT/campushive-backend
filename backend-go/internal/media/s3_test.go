@@ -186,3 +186,18 @@ func TestS3AdapterPresignStatOpenPutDelete(t *testing.T) {
 		t.Fatalf("fake object count = %d, want 1", len(fake.objects))
 	}
 }
+
+func TestS3RejectsHTTPWhenTLSIsRequired(t *testing.T) {
+	_, server := newFakeS3(t, "campus-media")
+	_, err := NewS3(config.S3Cfg{
+		Endpoint:       server.URL,
+		Bucket:         "campus-media",
+		AccessKey:      "test-access",
+		SecretKey:      "test-secret",
+		ForcePathStyle: true,
+		RequireTLS:     true,
+	})
+	if err == nil {
+		t.Fatal("NewS3 accepted an HTTP endpoint when TLS is required")
+	}
+}

@@ -63,12 +63,17 @@ type SearchResults struct {
 
 // Handler handles search requests.
 type Handler struct {
-	db *database.DB
+	db          *database.DB
+	mediaConfig posts.MediaURLConfig
 }
 
 // NewHandler constructs a search Handler.
-func NewHandler(db *database.DB) *Handler {
-	return &Handler{db: db}
+func NewHandler(db *database.DB, mediaConfigs ...posts.MediaURLConfig) *Handler {
+	handler := &Handler{db: db}
+	if len(mediaConfigs) > 0 {
+		handler.mediaConfig = mediaConfigs[0]
+	}
+	return handler
 }
 
 // Register mounts search routes.
@@ -303,7 +308,7 @@ func (h *Handler) execute(ctx context.Context, viewerID, q, searchType string, l
 	}
 
 	if want("posts") {
-		found, err := posts.SearchVisiblePosts(ctx, h.db, vctx, q, limit)
+		found, err := posts.SearchVisiblePosts(ctx, h.db, vctx, q, limit, h.mediaConfig)
 		if err != nil {
 			return SearchResults{}, err
 		}
