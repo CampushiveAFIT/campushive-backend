@@ -110,20 +110,6 @@ func TestPostCreateMentionEventFlowsThroughOutboxToNotification(t *testing.T) {
 	if err := db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM "Notification" WHERE "data"->>'postId' IN ($1,$2,$3)`, removedPost.ID, deletedPost.ID, missingLinkPost.ID).Scan(&invalidEventNotifications); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("delivery intents before drain: push=%d realtime=%d now=%s processorNow=%s", intentCount/2, intentCount/2, time.Now().UTC(), now)
-	rows, err := db.Pool.Query(ctx, `SELECT "type","status"::text,"availableAt" FROM "DomainEvent" WHERE "type" LIKE 'notification.%'`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for rows.Next() {
-		var kind, status string
-		var available time.Time
-		if err := rows.Scan(&kind, &status, &available); err != nil {
-			t.Fatal(err)
-		}
-		t.Logf("intent type=%s status=%s availableAt=%s", kind, status, available)
-	}
-	rows.Close()
 	if invalidEventNotifications != 0 {
 		t.Fatalf("invalidated mentions created %d notifications", invalidEventNotifications)
 	}
