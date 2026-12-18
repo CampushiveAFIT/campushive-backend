@@ -74,7 +74,14 @@ func TestPostCreateMentionEventFlowsThroughOutboxToNotification(t *testing.T) {
 		t.Fatalf("insert duplicate delivery event: %v", err)
 	}
 
-	now := time.Now().UTC().Add(2 * time.Second)
+	now := time.Now().UTC().Add(time.Hour)
+	var pendingSources int
+	if err := db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM "DomainEvent" WHERE "type" IN ('post.created','user.mentioned') AND "status"='PENDING'`).Scan(&pendingSources); err != nil {
+		t.Fatal(err)
+	}
+	if pendingSources < 5 {
+		t.Fatalf("post service produced %d source events; want at least 5", pendingSources)
+	}
 	realtimeEmitter := &recordingEmitter{}
 	pusher := &recordingPusher{}
 	processor := NewProcessor(db, realtimeEmitter, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), pusher)
