@@ -14,10 +14,10 @@ import (
 
 // Server wraps the gsocketio server with notification-specific functionality.
 type Server struct {
-	sio      *sio.Server
-	auth     *AuthHandler
-	logger   *slog.Logger
-	emitFunc func(userID string, payload any)
+	sio         *sio.Server
+	auth        *AuthHandler
+	logger      *slog.Logger
+	emitFunc    func(userID string, payload any)
 	corsOrigins []string
 }
 
@@ -118,9 +118,14 @@ func (s *Server) SetEmitFunc(fn func(userID string, payload any)) {
 	s.emitFunc = fn
 }
 
-// EmitToUser emits a notification to a specific user's room.
-// Best-effort delivery: logs warning on failure, doesn't fail the caller.
+// EmitToUser emits best-effort to a specific user's room. Durable notification
+// delivery uses CheckedNotificationEmitter so failures reach the outbox.
 func (s *Server) EmitToUser(userID string, payload any) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Warn("realtime emit failed (panic)", "userId", userID, "error", r)
+		}
+	}()
 	if s.emitFunc != nil {
 		s.emitFunc(userID, payload)
 		return
@@ -128,12 +133,6 @@ func (s *Server) EmitToUser(userID string, payload any) {
 
 	// Default implementation using gsocketio
 	room := UserRoom(userID)
-	defer func() {
-		if r := recover(); r != nil {
-			s.logger.Warn("realtime emit failed (panic)", "userId", userID, "error", r)
-		}
-	}()
-
 	s.sio.ToRoom(DefaultNamespace, room, NotificationCreatedEvent, nil, payload)
 }
 

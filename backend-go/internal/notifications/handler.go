@@ -8,6 +8,7 @@ import (
 	"campus-hive/backend-go/internal/database"
 	"campus-hive/backend-go/internal/httpx"
 	"campus-hive/backend-go/internal/identity"
+	"campus-hive/backend-go/internal/realtime"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -18,7 +19,7 @@ type Handler struct {
 }
 
 // NewHandler constructs a Handler.
-func NewHandler(db *database.DB, rt Emitter, p ...Pusher) *Handler {
+func NewHandler(db *database.DB, rt realtime.Emitter, p ...Pusher) *Handler {
 	svc := NewService(db).WithRealtime(rt)
 	if len(p) > 0 && p[0] != nil {
 		svc = svc.WithPush(p[0])

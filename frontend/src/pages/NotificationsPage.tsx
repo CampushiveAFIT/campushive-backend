@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CalendarX,
   CheckCheck,
@@ -43,9 +43,17 @@ export function NotificationsPage() {
   const [filter, setFilter] = useState<'all' | 'unread'>('all');
   const [markingAll, setMarkingAll] = useState(false);
 
-  const { data: notifications = [], isLoading } = useQuery({
+  const { data, isLoading, hasNextPage, isFetchingNextPage, fetchNextPage } = useInfiniteQuery({
     queryKey: ['notifications', filter, dataSource],
-    queryFn: () => notificationService.list(filter === 'unread'),
+    initialPageParam: null as string | null,
+    queryFn: ({ pageParam }) => notificationService.list(filter === 'unread', pageParam),
+    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+  });
+  const seenNotificationIDs = new Set<string>();
+  const notifications = (data?.pages.flatMap((page) => page.items) ?? []).filter((item) => {
+    if (seenNotificationIDs.has(item.id)) return false;
+    seenNotificationIDs.add(item.id);
+    return true;
   });
 
   const refresh = async () => {
@@ -205,6 +213,16 @@ export function NotificationsPage() {
                 </button>
               );
             })}
+            {hasNextPage && (
+              <button
+                type="button"
+                disabled={isFetchingNextPage}
+                onClick={() => void fetchNextPage()}
+                className="retro-press mx-auto block rounded-full border-2 border-black bg-white px-5 py-2 text-sm font-bold shadow-[2px_2px_0px_#000000] disabled:opacity-50"
+              >
+                {isFetchingNextPage ? 'Loading…' : 'Load older notifications'}
+              </button>
+            )}
           </div>
         )}
       </div>

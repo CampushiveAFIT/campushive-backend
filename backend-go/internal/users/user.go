@@ -13,6 +13,14 @@ const (
 
 type VerificationStatus string
 
+type MessagingPrivacy string
+
+const (
+	MessagingPrivacyAnyone     MessagingPrivacy = "ANYONE"
+	MessagingPrivacyFollowers  MessagingPrivacy = "FOLLOWERS"
+	MessagingPrivacyUniversity MessagingPrivacy = "UNIVERSITY"
+)
+
 const (
 	VerificationUnverified VerificationStatus = "UNVERIFIED"
 	VerificationPending    VerificationStatus = "PENDING"
@@ -30,6 +38,7 @@ type User struct {
 	Bio                *string
 	Role               Role
 	VerificationStatus VerificationStatus
+	MessagingPrivacy   MessagingPrivacy
 	IsActive           bool
 	EmailVerifiedAt    *time.Time
 	CreatedAt          time.Time
@@ -46,6 +55,7 @@ type SafeUser struct {
 	Bio                *string            `json:"bio"`
 	Role               Role               `json:"role"`
 	VerificationStatus VerificationStatus `json:"verificationStatus"`
+	MessagingPrivacy   MessagingPrivacy   `json:"messagingPrivacy"`
 	EmailVerifiedAt    *time.Time         `json:"emailVerifiedAt"`
 	CreatedAt          time.Time          `json:"createdAt"`
 	UpdatedAt          time.Time          `json:"updatedAt"`
@@ -60,13 +70,14 @@ func ToSafeUser(user User) SafeUser {
 		Bio:                user.Bio,
 		Role:               user.Role,
 		VerificationStatus: user.VerificationStatus,
+		MessagingPrivacy:   user.MessagingPrivacy,
 		EmailVerifiedAt:    user.EmailVerifiedAt,
 		CreatedAt:          user.CreatedAt,
 		UpdatedAt:          user.UpdatedAt,
 	}
 }
 
-const UserColumns = `"id", "email", "passwordHash", "displayName", "avatarUrl", "bio", "role", "verificationStatus", "isActive", "emailVerifiedAt", "createdAt", "updatedAt"`
+const UserColumns = `"id", "email", "passwordHash", "displayName", "avatarUrl", "bio", "role", "verificationStatus", "messagingPrivacy", "isActive", "emailVerifiedAt", "createdAt", "updatedAt"`
 
 func ScanUser(row interface{ Scan(...any) error }) (User, error) {
 	var user User
@@ -79,6 +90,7 @@ func ScanUser(row interface{ Scan(...any) error }) (User, error) {
 		&user.Bio,
 		&user.Role,
 		&user.VerificationStatus,
+		&user.MessagingPrivacy,
 		&user.IsActive,
 		&user.EmailVerifiedAt,
 		&user.CreatedAt,

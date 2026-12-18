@@ -240,6 +240,15 @@ func TestServer_EmitToUser(t *testing.T) {
 	rt.EmitToUser(userID, notification)
 }
 
+func TestServer_EmitToUserLogsTransportPanic(t *testing.T) {
+	cfg := config.Config{JWT: config.JWTCfg{AccessSecret: "test-secret", RefreshSecret: "test-refresh-secret", AccessTTLSec: 900, RefreshTTLDay: 30}}
+	rt := NewServer(cfg, auth.NewTokenService(cfg.JWT), logging.New("debug"))
+	rt.SetEmitFunc(func(string, any) { panic("transport unavailable") })
+	// Legacy realtime emits remain best effort; durable notifications use the
+	// checked interface implemented by the moderation-aware server.
+	rt.EmitToUser("user-1", map[string]string{"id": "notification-1"})
+}
+
 func TestUserRoom(t *testing.T) {
 	userID := "user-123"
 	room := UserRoom(userID)
@@ -260,8 +269,8 @@ func TestConstants(t *testing.T) {
 
 // mockConn implements the minimal sio.Conn interface for testing
 type mockConn struct {
-	ctx        any
-	namespace  string
+	ctx       any
+	namespace string
 }
 
 func (m *mockConn) Context() any {

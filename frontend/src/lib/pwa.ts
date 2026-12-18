@@ -101,6 +101,7 @@ export async function showRealtimeNotification(
   title: string,
   body?: string | null,
   url = '/',
+  tag?: string,
 ): Promise<void> {
   if (typeof window === 'undefined' || !('Notification' in window)) return;
   if (Notification.permission !== 'granted') return;
@@ -113,10 +114,11 @@ export async function showRealtimeNotification(
         icon: '/icon.svg',
         badge: '/icon.svg',
         data: { url },
+        tag,
       });
       return;
     }
-    new Notification(title, { body: body ?? undefined, icon: '/icon.svg' });
+    new Notification(title, { body: body ?? undefined, icon: '/icon.svg', tag });
   } catch {
     // Ignore when blocked by browser background policy
   }

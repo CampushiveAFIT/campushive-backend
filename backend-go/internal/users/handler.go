@@ -58,13 +58,14 @@ func (v UpdateValue) pointer() *string {
 }
 
 type ProfileUpdate struct {
-	DisplayName UpdateValue
-	Bio         UpdateValue
-	AvatarURL   UpdateValue
+	DisplayName      UpdateValue
+	Bio              UpdateValue
+	AvatarURL        UpdateValue
+	MessagingPrivacy UpdateValue
 }
 
 func (u ProfileUpdate) empty() bool {
-	return !u.DisplayName.Present && !u.Bio.Present && !u.AvatarURL.Present
+	return !u.DisplayName.Present && !u.Bio.Present && !u.AvatarURL.Present && !u.MessagingPrivacy.Present
 }
 
 func (s *Service) UpdateProfile(ctx context.Context, userID string, update ProfileUpdate) (SafeUser, error) {
@@ -74,8 +75,8 @@ func (s *Service) UpdateProfile(ctx context.Context, userID string, update Profi
 	if update.DisplayName.Present && update.DisplayName.Null {
 		return SafeUser{}, httpx.Internal(errors.New("displayName may not be null"))
 	}
-	sets := make([]string, 0, 4)
-	args := make([]any, 0, 4)
+	sets := make([]string, 0, 5)
+	args := make([]any, 0, 5)
 	if update.DisplayName.Present {
 		args = append(args, nullableTrim(update.DisplayName.Text))
 		sets = append(sets, fmt.Sprintf(`"displayName" = $%d`, len(args)))
@@ -87,6 +88,10 @@ func (s *Service) UpdateProfile(ctx context.Context, userID string, update Profi
 	if update.AvatarURL.Present {
 		args = append(args, update.AvatarURL.pointer())
 		sets = append(sets, fmt.Sprintf(`"avatarUrl" = $%d`, len(args)))
+	}
+	if update.MessagingPrivacy.Present {
+		args = append(args, update.MessagingPrivacy.Text)
+		sets = append(sets, fmt.Sprintf(`"messagingPrivacy" = $%d`, len(args)))
 	}
 	args = append(args, s.now())
 	sets = append(sets, fmt.Sprintf(`"updatedAt" = $%d`, len(args)))
@@ -142,13 +147,16 @@ func (h *Handler) updateMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func DecodeProfileUpdate(r *http.Request) (ProfileUpdate, error) {
-	body, err := httpx.DecodeBody(r, "displayName", "bio", "avatarUrl")
+	body, err := httpx.DecodeBody(r, "displayName", "bio", "avatarUrl", "messagingPrivacy")
 	if err != nil {
 		return ProfileUpdate{}, err
 	}
 	displayName := body.String("displayName").Transform(validate.Trim).Optional()
 	bio := body.String("bio").Optional()
 	avatarURL := body.String("avatarUrl").Optional()
+	messagingPrivacy := body.String("messagingPrivacy").Transform(func(value string) string {
+		return strings.ToUpper(strings.TrimSpace(value))
+	}).Optional()
 
 	var errors validate.Errors
 	errors.Whitelist(body.Unknown())
@@ -158,14 +166,26 @@ func DecodeProfileUpdate(r *http.Request) (ProfileUpdate, error) {
 	errors.IsString(bio)
 	errors.MaxLength(avatarURL, 2048)
 	errors.URL(avatarURL)
+	errors.IsString(messagingPrivacy)
+	if messagingPrivacy.Present() && !messagingPrivacy.IsNull {
+		switch MessagingPrivacy(strings.ToUpper(strings.TrimSpace(messagingPrivacy.Value()))) {
+		case MessagingPrivacyAnyone, MessagingPrivacyFollowers, MessagingPrivacyUniversity:
+		default:
+			errors.Add("messagingPrivacy must be ANYONE, FOLLOWERS, or UNIVERSITY")
+		}
+	}
+	if messagingPrivacy.IsNull {
+		errors.Add("messagingPrivacy may not be null")
+	}
 	if len(errors) > 0 {
 		return ProfileUpdate{}, httpx.ValidationError(errors)
 	}
 
 	return ProfileUpdate{
-		DisplayName: updateValue(displayName),
-		Bio:         updateValue(bio),
-		AvatarURL:   updateValue(avatarURL),
+		DisplayName:      updateValue(displayName),
+		Bio:              updateValue(bio),
+		AvatarURL:        updateValue(avatarURL),
+		MessagingPrivacy: updateValue(messagingPrivacy),
 	}, nil
 }
 

@@ -59,12 +59,20 @@ export function App() {
 
   useEffect(() => {
     realtime.setListeners({
+      onConnect: () => {
+        // Notifications are persisted; refetch after every socket reconnect to
+        // recover events emitted while this client was offline.
+        void queryClient.invalidateQueries({ queryKey: ['notifications'] });
+        void queryClient.invalidateQueries({ queryKey: ['unread-counts'] });
+        void queryClient.invalidateQueries({ queryKey: ['conversations'] });
+        void queryClient.invalidateQueries({ queryKey: ['messages'] });
+      },
       onNotificationCreated: (notif) => {
         void queryClient.invalidateQueries({ queryKey: ['notifications'] });
         void queryClient.invalidateQueries({ queryKey: ['unread-counts'] });
         const postId = notif.data?.postId;
         const url = typeof postId === 'string' ? `/posts/${postId}` : '/notifications';
-        void showRealtimeNotification(notif.title, notif.body, url);
+        void showRealtimeNotification(notif.title, notif.body, url, notif.id);
       },
       onMessageCreated: (msg) => {
         void queryClient.invalidateQueries({ queryKey: ['messages', msg.conversationId] });
@@ -74,6 +82,7 @@ export function App() {
           msg.sender?.displayName ?? 'New message',
           msg.body,
           `/messages/${msg.conversationId}`,
+          msg.id,
         );
       },
       onMessageUpdated: (msg) => {
