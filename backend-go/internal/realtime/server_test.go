@@ -212,8 +212,70 @@ func TestRedisDisconnectFailureKeepsSuspensionGateAndLocalDisconnect(t *testing.
 	if active {
 		t.Fatal("Redis failure must not roll back committed suspension")
 	}
-	if err := server.EmitNotificationToUser(context.Background(), userID, map[string]string{"id": "n1"}); err == nil {
-		t.Fatal("checked realtime delivery should deny suspended account")
+	if err := server.EmitNotificationToUser(context.Background(), userID, map[string]string{"id": "n1"}); !errors.Is(err, ErrNotificationRecipientInactive) {
+		t.Fatalf("checked realtime delivery error=%v, want ErrNotificationRecipientInactive", err)
+	}
+}
+
+func TestCheckedNotificationEmitHoldsAccountLockThroughEmit(t *testing.T) {
+	testutil.SkipIfNoDatabase(t)
+	testutil.ResetDatabase(t)
+	db := testutil.OpenDB(t)
+	defer db.Close()
+	userID := seedRealtimeUser(t, db, "STUDENT")
+	moderatorID := seedRealtimeUser(t, db, "MODERATOR")
+	cfg := testutil.TestConfig(t)
+	tokens := auth.NewTokenService(cfg.JWT)
+	server := NewServerWithDisconnectBus(cfg, tokens, testutil.TestLogger(t), db, &memoryDisconnectBus{})
+	emitEntered := make(chan struct{})
+	finishEmit := make(chan struct{})
+	server.SetEmitFunc(func(string, any) {
+		close(emitEntered)
+		<-finishEmit
+	})
+
+	emitDone := make(chan error, 1)
+	go func() {
+		emitDone <- server.EmitNotificationToUser(context.Background(), userID, map[string]string{"id": "n1"})
+	}()
+	select {
+	case <-emitEntered:
+	case <-time.After(time.Second):
+		t.Fatal("notification emit did not start")
+	}
+
+	suspendDone := make(chan error, 1)
+	go func() {
+		suspendDone <- moderation.NewService(db, server).SuspendUser(context.Background(), moderatorID, userID, "lock test")
+	}()
+	select {
+	case err := <-suspendDone:
+		t.Fatalf("suspension completed while checked emit held the account lock: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(finishEmit)
+	if err := <-emitDone; err != nil {
+		t.Fatalf("checked emit: %v", err)
+	}
+	if err := <-suspendDone; err != nil {
+		t.Fatalf("suspension after emit: %v", err)
+	}
+}
+
+func TestCheckedNotificationEmitReturnsDatabaseErrorsAsTransient(t *testing.T) {
+	testutil.SkipIfNoDatabase(t)
+	testutil.ResetDatabase(t)
+	db := testutil.OpenDB(t)
+	userID := seedRealtimeUser(t, db, "STUDENT")
+	cfg := testutil.TestConfig(t)
+	server := NewServerWithDisconnectBus(cfg, auth.NewTokenService(cfg.JWT), testutil.TestLogger(t), db, nil)
+	db.Close()
+	err := server.EmitNotificationToUser(context.Background(), userID, map[string]string{"id": "n1"})
+	if err == nil {
+		t.Fatal("closed database should fail checked notification delivery")
+	}
+	if errors.Is(err, ErrNotificationRecipientInactive) {
+		t.Fatalf("database error was misclassified as permanent inactivity: %v", err)
 	}
 }
 

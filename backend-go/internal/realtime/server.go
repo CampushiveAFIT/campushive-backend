@@ -14,6 +14,7 @@ import (
 	"campus-hive/backend-go/internal/config"
 	"campus-hive/backend-go/internal/database"
 
+	"github.com/jackc/pgx/v5"
 	sio "github.com/shishir1290/gsocketio"
 )
 
@@ -168,16 +169,28 @@ func (s *Server) EmitToUser(userID string, payload any) {
 // durable outbox callers. It preserves the same suspension gate as EmitToUser
 // while returning failures so the caller can retry.
 func (s *Server) EmitNotificationToUser(ctx context.Context, userID string, payload any) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if userID == "" {
 		return errors.New("user id is required for notification delivery")
 	}
-	if !s.canDeliverToUser(userID) {
-		return fmt.Errorf("notification delivery denied for inactive or unavailable account")
+	if s.db == nil {
+		return errors.New("notification delivery database is unavailable")
 	}
-	return s.emitNotification(userID, payload)
+	checkedCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return s.db.InTx(checkedCtx, func(tx pgx.Tx) error {
+		var active bool
+		err := tx.QueryRow(checkedCtx, `SELECT "isActive" FROM "User" WHERE "id" = $1 FOR SHARE`, userID).Scan(&active)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && !active) {
+			return ErrNotificationRecipientInactive
+		}
+		if err != nil {
+			return fmt.Errorf("check notification recipient status: %w", err)
+		}
+		// Keep the account row share-locked through emission so a suspension
+		// UPDATE either commits first and suppresses delivery, or waits until
+		// this already-authorized emit has finished.
+		return s.emitNotification(userID, payload)
+	})
 }
 
 func (s *Server) emitNotification(userID string, payload any) (err error) {

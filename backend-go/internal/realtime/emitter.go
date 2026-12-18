@@ -1,6 +1,11 @@
 package realtime
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+var ErrNotificationRecipientInactive = errors.New("notification recipient is inactive")
 
 // Emitter is the interface for emitting realtime events.
 // This allows the notifications package to depend on an interface rather than the concrete Server.
