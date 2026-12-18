@@ -52,7 +52,7 @@ func openMessagingTestDB(t *testing.T) *database.DB {
 		`CREATE TYPE "MessagingPrivacy" AS ENUM ('ANYONE','FOLLOWERS','UNIVERSITY')`,
 		`CREATE TYPE "ConversationType" AS ENUM ('DIRECT')`,
 		`CREATE TYPE "DomainEventStatus" AS ENUM ('PENDING','PROCESSING','DONE','FAILED')`,
-		`CREATE TABLE "User" ("id" TEXT PRIMARY KEY,"displayName" TEXT,"avatarUrl" TEXT,"isActive" BOOLEAN NOT NULL DEFAULT true,"messagingPrivacy" "MessagingPrivacy" NOT NULL DEFAULT 'ANYONE')`,
+		`CREATE TABLE "User" ("id" TEXT PRIMARY KEY,"displayName" TEXT,"avatarUrl" TEXT,"isActive" BOOLEAN NOT NULL DEFAULT true,"messagingPrivacy" "MessagingPrivacy" NOT NULL DEFAULT 'FOLLOWERS')`,
 		`CREATE TABLE "Follow" ("id" TEXT PRIMARY KEY,"followerId" TEXT NOT NULL,"followingId" TEXT NOT NULL)`,
 		`CREATE TABLE "Block" ("id" TEXT PRIMARY KEY,"blockerId" TEXT NOT NULL,"blockedId" TEXT NOT NULL)`,
 		`CREATE TABLE "UniversityMembership" ("id" TEXT PRIMARY KEY,"userId" TEXT NOT NULL,"universityId" TEXT NOT NULL,"status" TEXT NOT NULL)`,
@@ -95,7 +95,7 @@ func insertMessagingUser(t *testing.T, db *database.DB, id, privacy string) {
 	}
 }
 
-func TestMessagingPrivacyDefaultsToAnyoneAndUsesRecipientPreference(t *testing.T) {
+func TestMessagingPrivacyDefaultsToFollowersAndUsesRecipientPreference(t *testing.T) {
 	db := openMessagingTestDB(t)
 	ctx := context.Background()
 	insertMessagingUser(t, db, "default-user", "")
@@ -103,27 +103,26 @@ func TestMessagingPrivacyDefaultsToAnyoneAndUsesRecipientPreference(t *testing.T
 	if err := db.Pool.QueryRow(ctx, `SELECT "messagingPrivacy"::text FROM "User" WHERE "id"='default-user'`).Scan(&defaultPrivacy); err != nil {
 		t.Fatal(err)
 	}
-	if defaultPrivacy != "ANYONE" {
-		t.Fatalf("database default=%q; want ANYONE", defaultPrivacy)
+	if defaultPrivacy != "FOLLOWERS" {
+		t.Fatalf("database default=%q; want FOLLOWERS", defaultPrivacy)
 	}
 
 	insertMessagingUser(t, db, "sender", "ANYONE")
-	insertMessagingUser(t, db, "recipient", "FOLLOWERS")
 	svc := NewService(db)
-	if _, created, err := svc.GetOrCreateDirect(ctx, "sender", "recipient"); err == nil || created {
+	if _, created, err := svc.GetOrCreateDirect(ctx, "sender", "default-user"); err == nil || created {
 		t.Fatal("recipient FOLLOWERS policy should reject sender without follow")
 	}
 	// The direction is recipient follows sender. Reverse follow does not grant access.
-	if _, err := db.Pool.Exec(ctx, `INSERT INTO "Follow" ("id","followerId","followingId") VALUES ('reverse','sender','recipient')`); err != nil {
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO "Follow" ("id","followerId","followingId") VALUES ('reverse','sender','default-user')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, created, err := svc.GetOrCreateDirect(ctx, "sender", "recipient"); err == nil || created {
+	if _, created, err := svc.GetOrCreateDirect(ctx, "sender", "default-user"); err == nil || created {
 		t.Fatal("sender following recipient must not satisfy FOLLOWERS policy")
 	}
-	if _, err := db.Pool.Exec(ctx, `INSERT INTO "Follow" ("id","followerId","followingId") VALUES ('target-follows','recipient','sender')`); err != nil {
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO "Follow" ("id","followerId","followingId") VALUES ('target-follows','default-user','sender')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, created, err := svc.GetOrCreateDirect(ctx, "sender", "recipient"); err != nil || !created {
+	if _, created, err := svc.GetOrCreateDirect(ctx, "sender", "default-user"); err != nil || !created {
 		t.Fatalf("recipient follows sender: created=%v err=%v", created, err)
 	}
 

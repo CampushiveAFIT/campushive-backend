@@ -111,8 +111,8 @@ func TestMessagingPrivacyCreationReadAndUpdateDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Me: %v", err)
 	}
-	if initial.MessagingPrivacy != MessagingPrivacyAnyone {
-		t.Fatalf("created user privacy=%q; want ANYONE", initial.MessagingPrivacy)
+	if initial.MessagingPrivacy != MessagingPrivacyFollowers {
+		t.Fatalf("created user privacy=%q; want FOLLOWERS", initial.MessagingPrivacy)
 	}
 	updated, err := service.UpdateProfile(ctx, userID, ProfileUpdate{MessagingPrivacy: UpdateValue{Present: true, Text: string(MessagingPrivacyFollowers)}})
 	if err != nil {
