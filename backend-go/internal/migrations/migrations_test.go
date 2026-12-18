@@ -205,6 +205,7 @@ func TestMigrationsApplyToVirginDatabase(t *testing.T) {
 		"CommunityMembership", "Follow", "Block", "Post", "Like", "Comment",
 		"Event", "Ticket", "DomainEvent", "Notification", "NotificationPreference",
 		"Conversation", "ConversationMember", "Message", "Report", "AuditLog",
+		"Bookmark", "Hashtag", "PostHashtag", "PostMention", "PostMedia",
 	} {
 		if !contains(schema.Tables, table) {
 			t.Errorf("missing table %q after migration", table)
@@ -215,8 +216,18 @@ func TestMigrationsApplyToVirginDatabase(t *testing.T) {
 			t.Errorf("%q must not be treated as application schema", table)
 		}
 	}
-	if len(schema.Enums) != 19 {
-		t.Errorf("enum count = %d, want 19", len(schema.Enums))
+	if len(schema.Enums) != 20 {
+		t.Errorf("enum count = %d, want 20", len(schema.Enums))
+	}
+	var messagingPrivacyDefault string
+	if err := openPool(t, databaseURL).QueryRow(ctx, `
+		SELECT column_default FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'User' AND column_name = 'messagingPrivacy'
+	`).Scan(&messagingPrivacyDefault); err != nil {
+		t.Fatalf("load messaging privacy default: %v", err)
+	}
+	if !strings.Contains(messagingPrivacyDefault, "FOLLOWERS") {
+		t.Errorf("messagingPrivacy default = %q, want FOLLOWERS", messagingPrivacyDefault)
 	}
 
 	allSchemaObjects := append(append([]string{}, schema.Constraints...), schema.Indexes...)

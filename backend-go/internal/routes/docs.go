@@ -387,9 +387,9 @@ func documentUniversityPaths(document *openapi.Document) {
 
 	// Posts
 	addDocumentedPath(document, "/posts", "post", openapi.Operation{
-		Summary: "Create a post", Tags: []string{"posts"}, Security: bearer,
+		Summary: "Create a post (optional media[] of hosted https URLs)", Tags: []string{"posts"}, Security: bearer,
 		RequestBody: jsonBody("CreatePostRequest"),
-		Responses:   map[string]any{"201": jsonResponse("Post."), "400": errorResponse("Validation."), "403": errorResponse("No university membership.")},
+		Responses:   map[string]any{"201": jsonResponse("Post with media[] metadata."), "400": errorResponse("Validation."), "403": errorResponse("No university membership.")},
 	})
 	addDocumentedPath(document, "/posts/{id}", "get", openapi.Operation{
 		Summary: "Post detail (visibility-enforced)", Tags: []string{"posts"}, Security: bearer,
@@ -411,6 +411,34 @@ func documentUniversityPaths(document *openapi.Document) {
 	addDocumentedPath(document, "/posts/{id}/like", "delete", openapi.Operation{
 		Summary: "Unlike a post (idempotent)", Tags: []string{"posts"}, Security: bearer,
 		Responses: map[string]any{"200": jsonResponse("{liked: false, likeCount}.")},
+	})
+	addDocumentedPath(document, "/posts/{id}/bookmark", "post", openapi.Operation{
+		Summary: "Bookmark a post (idempotent)", Tags: []string{"posts"}, Security: bearer,
+		Responses: map[string]any{"200": jsonResponse("{bookmarked: true}."), "404": errorResponse("Not found/invisible.")},
+	})
+	addDocumentedPath(document, "/posts/{id}/bookmark", "delete", openapi.Operation{
+		Summary: "Remove a bookmark (idempotent)", Tags: []string{"posts"}, Security: bearer,
+		Responses: map[string]any{"200": jsonResponse("{bookmarked: false}.")},
+	})
+	addDocumentedPath(document, "/users/me/bookmarks", "get", openapi.Operation{
+		Summary: "List the viewer's bookmarked posts (newest bookmark first)", Tags: []string{"posts"}, Security: bearer,
+		Responses: map[string]any{"200": jsonResponse("Paginated posts with bookmarkedByMe=true."), "401": errorResponse("Unauthorized.")},
+	})
+	addDocumentedPath(document, "/hashtags", "get", openapi.Operation{
+		Summary: "Search hashtags by prefix (most-used first)", Tags: []string{"posts"}, Security: bearer,
+		Responses: map[string]any{"200": jsonResponse("{items: [{name, postCount}]}"), "401": errorResponse("Unauthorized.")},
+	})
+	addDocumentedPath(document, "/hashtags/{name}/posts", "get", openapi.Operation{
+		Summary: "List visible posts with a hashtag", Tags: []string{"posts"}, Security: bearer,
+		Responses: map[string]any{"200": jsonResponse("Paginated posts."), "404": errorResponse("Hashtag not found.")},
+	})
+	addDocumentedPath(document, "/hashtags/trending", "get", openapi.Operation{
+		Summary: "Trending hashtags by recent post activity (default 7-day window)", Tags: []string{"posts"}, Security: bearer,
+		Responses: map[string]any{"200": jsonResponse("{items: [{name, postCount, totalCount, lastUsedAt}]}"), "401": errorResponse("Unauthorized.")},
+	})
+	addDocumentedPath(document, "/feed/trending", "get", openapi.Operation{
+		Summary: "Public posts ranked by engagement (likes/comments + recency)", Tags: []string{"posts"}, Security: bearer,
+		Responses: map[string]any{"200": jsonResponse("Paginated FeedPage of POST items."), "401": errorResponse("Unauthorized.")},
 	})
 	addDocumentedPath(document, "/posts/{id}/comments", "post", openapi.Operation{
 		Summary: "Comment on a post", Tags: []string{"posts"}, Security: bearer,

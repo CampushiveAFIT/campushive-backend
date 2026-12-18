@@ -62,6 +62,7 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	messagesAPI := routex.Authed(api, "/messages", guard)
 	feedAPI := routex.Authed(api, "/feed", guard)
 	searchAPI := routex.Authed(api, "/search", guard)
+	hashtagsAPI := routex.Authed(api, "/hashtags", guard)
 	reportsAPI := routex.Authed(api, "/reports", guard)
 	moderationAPI := routex.Authed(api, "/moderation", guard, moderation.RequireCurrentModerator(deps.DB))
 
@@ -70,7 +71,7 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	univHandler.Register(universitiesAPI, usersAPI)
 	commHandler.Register(communitiesAPI)
 	graphHandler.Register(usersAPI)
-	postsHandler.Register(postsAPI, commentsAPI, usersAPI, universitiesAPI, communitiesAPI)
+	postsHandler.Register(postsAPI, commentsAPI, usersAPI, universitiesAPI, communitiesAPI, hashtagsAPI)
 	notifHandler.Register(notificationsAPI, usersAPI)
 	pushHandler.Register(pushAPI)
 	msgHandler.Register(conversationsAPI, messagesAPI)
