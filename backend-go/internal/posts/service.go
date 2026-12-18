@@ -11,6 +11,7 @@ import (
 
 	"campus-hive/backend-go/internal/database"
 	"campus-hive/backend-go/internal/httpx"
+	"campus-hive/backend-go/internal/media"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -48,13 +49,47 @@ func insertPostDomainEvent(ctx context.Context, tx pgx.Tx, eventType, postID, ac
 	return nil
 }
 
-type Service struct {
-	db  *database.DB
-	now func() time.Time
+type Option func(*Service)
+
+func WithMediaPublicBase(base string) Option {
+	return func(s *Service) {
+		base = strings.TrimRight(strings.TrimSpace(base), "/")
+		if base != "" {
+			s.mediaBase = base
+		}
+	}
 }
 
-func NewService(db *database.DB) *Service {
-	return &Service{db: db, now: time.Now}
+func WithMediaCleanupRetention(retention time.Duration) Option {
+	return func(s *Service) {
+		s.cleanupRetention = retention
+	}
+}
+
+type Service struct {
+	db               *database.DB
+	now              func() time.Time
+	mediaBase        string
+	cleanupRetention time.Duration
+}
+
+func NewService(db *database.DB, opts ...Option) *Service {
+	s := &Service{
+		db:               db,
+		now:              time.Now,
+		mediaBase:        "http://localhost:3000/api/v1/media-files",
+		cleanupRetention: 24 * time.Hour,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
+}
+
+func (s *Service) mediaURL(key string) string {
+	return strings.TrimRight(s.mediaBase, "/") + "/" + key
 }
 
 // ------------------------------------------------------------------ helpers
@@ -236,7 +271,7 @@ func (s *Service) Create(ctx context.Context, authorID string, req CreatePostReq
 		if err := s.syncPostTags(ctx, tx, postID, membership.UniversityID, req.Content); err != nil {
 			return err
 		}
-		if err := s.syncPostMedia(ctx, tx, postID, req.Media); err != nil {
+		if err := s.syncPostMedia(ctx, tx, postID, authorID, req.Media); err != nil {
 			return err
 		}
 		if err := insertPostDomainEvent(ctx, tx, "post.created", postID, authorID, map[string]string{"postId": postID}, now); err != nil {
@@ -424,7 +459,7 @@ func (s *Service) Update(ctx context.Context, viewerID, postID string, req Updat
 			}
 		}
 		if req.Media != nil {
-			return s.syncPostMedia(ctx, tx, postID, *req.Media)
+			return s.syncPostMedia(ctx, tx, postID, viewerID, *req.Media)
 		}
 		return nil
 	}); err != nil {
@@ -459,9 +494,36 @@ func (s *Service) Remove(ctx context.Context, viewerID, postID string) (map[stri
 	if p.AuthorID != viewerID {
 		return nil, httpx.Forbidden("Only the author can delete this post.")
 	}
-	if _, err := s.db.Pool.Exec(ctx,
-		`UPDATE "Post" SET "deletedAt" = $1 WHERE "id" = $2`, s.now(), postID); err != nil {
-		return nil, fmt.Errorf("delete post: %w", err)
+	now := s.now()
+	if err := s.db.InTx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT "mediaId" FROM "PostMedia" WHERE "postId" = $1 AND "mediaId" IS NOT NULL FOR UPDATE`, postID)
+		if err != nil {
+			return fmt.Errorf("load post media for deletion: %w", err)
+		}
+		var mediaIDs []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return fmt.Errorf("scan post media for deletion: %w", err)
+			}
+			mediaIDs = append(mediaIDs, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate post media for deletion: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE "Post" SET "deletedAt" = $1 WHERE "id" = $2`, now, postID); err != nil {
+			return fmt.Errorf("delete post: %w", err)
+		}
+		for _, mediaID := range mediaIDs {
+			if err := media.ScheduleDeleteTx(ctx, tx, mediaID, now, s.cleanupRetention); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	return map[string]bool{"deleted": true}, nil
 }

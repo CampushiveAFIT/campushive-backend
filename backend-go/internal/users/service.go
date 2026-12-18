@@ -10,17 +10,49 @@ import (
 
 	"campus-hive/backend-go/internal/database"
 	"campus-hive/backend-go/internal/httpx"
+	"campus-hive/backend-go/internal/media"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
-type Service struct {
-	db  *database.DB
-	now func() time.Time
+type Option func(*Service)
+
+func WithMediaPublicBase(base string) Option {
+	return func(s *Service) {
+		base = strings.TrimRight(strings.TrimSpace(base), "/")
+		if base != "" {
+			s.mediaBase = base
+		}
+	}
 }
 
-func NewService(db *database.DB) *Service {
-	return &Service{db: db, now: time.Now}
+func WithMediaCleanupRetention(retention time.Duration) Option {
+	return func(s *Service) {
+		s.cleanupRetention = retention
+	}
+}
+
+type Service struct {
+	db               *database.DB
+	now              func() time.Time
+	mediaBase        string
+	cleanupRetention time.Duration
+}
+
+func NewService(db *database.DB, opts ...Option) *Service {
+	s := &Service{
+		db:               db,
+		now:              time.Now,
+		mediaBase:        "http://localhost:3000/api/v1/media-files",
+		cleanupRetention: 24 * time.Hour,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
 }
 
 func (s *Service) Me(ctx context.Context, userID string) (SafeUser, error) {
@@ -43,6 +75,15 @@ func (s *Service) UpdateProfile(ctx context.Context, userID string, update Profi
 	}
 	if update.DisplayName.Present && update.DisplayName.Null {
 		return SafeUser{}, httpx.Internal(errors.New("displayName may not be null"))
+	}
+	if update.AvatarURL.Present && update.AvatarMediaID.Present {
+		return SafeUser{}, httpx.ValidationMessage("avatarUrl and avatarMediaId may not be combined.")
+	}
+	if update.AvatarMediaID.Present && !update.AvatarMediaID.Null {
+		if _, err := uuid.Parse(strings.TrimSpace(update.AvatarMediaID.Text)); err != nil {
+			return SafeUser{}, httpx.ValidationMessage("avatarMediaId must be a UUID.")
+		}
+		update.AvatarMediaID.Text = strings.TrimSpace(update.AvatarMediaID.Text)
 	}
 
 	// Username validation: format, reserved names, uniqueness.
@@ -72,25 +113,6 @@ func (s *Service) UpdateProfile(ctx context.Context, userID string, update Profi
 		}
 		update.Username = UpdateValue{Present: true, Text: raw}
 	}
-
-	sets := make([]string, 0, 5)
-	args := make([]any, 0, 5)
-	if update.DisplayName.Present {
-		args = append(args, nullableTrim(update.DisplayName.Text))
-		sets = append(sets, fmt.Sprintf(`"displayName" = $%d`, len(args)))
-	}
-	if update.Bio.Present {
-		args = append(args, update.Bio.pointer())
-		sets = append(sets, fmt.Sprintf(`"bio" = $%d`, len(args)))
-	}
-	if update.AvatarURL.Present {
-		args = append(args, update.AvatarURL.pointer())
-		sets = append(sets, fmt.Sprintf(`"avatarUrl" = $%d`, len(args)))
-	}
-	if update.Username.Present {
-		args = append(args, update.Username.pointer())
-		sets = append(sets, fmt.Sprintf(`"username" = $%d`, len(args)))
-	}
 	if update.MessagingPrivacy.Present {
 		if update.MessagingPrivacy.Null {
 			return SafeUser{}, httpx.NewError(http.StatusBadRequest, httpx.CodeValidationError, "messagingPrivacy may not be null")
@@ -100,24 +122,104 @@ func (s *Service) UpdateProfile(ctx context.Context, userID string, update Profi
 		default:
 			return SafeUser{}, httpx.NewError(http.StatusBadRequest, httpx.CodeValidationError, "messagingPrivacy must be ANYONE, FOLLOWERS, or UNIVERSITY")
 		}
-		args = append(args, update.MessagingPrivacy.Text)
-		sets = append(sets, fmt.Sprintf(`"messagingPrivacy" = $%d`, len(args)))
 	}
-	args = append(args, s.now())
-	sets = append(sets, fmt.Sprintf(`"updatedAt" = $%d`, len(args)))
-	args = append(args, userID)
 
-	row := s.db.Pool.QueryRow(ctx,
-		`UPDATE "User" SET `+joinComma(sets)+` WHERE "id" = $`+fmt.Sprint(len(args))+` RETURNING `+UserColumns,
-		args...)
-	user, err := ScanUser(row)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return SafeUser{}, httpx.NewError(http.StatusNotFound, httpx.CodeNotFound, "User not found.")
+	now := s.now()
+	var result User
+	err := s.db.InTx(ctx, func(tx pgx.Tx) error {
+		avatarChange := update.AvatarURL.Present || update.AvatarMediaID.Present
+		var oldMediaID *string
+		if avatarChange {
+			err := tx.QueryRow(ctx, `SELECT "avatarMediaId" FROM "User" WHERE "id" = $1 FOR UPDATE`, userID).Scan(&oldMediaID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return httpx.NewError(http.StatusNotFound, httpx.CodeNotFound, "User not found.")
+			}
+			if err != nil {
+				return fmt.Errorf("lock user avatar: %w", err)
+			}
 		}
-		return SafeUser{}, fmt.Errorf("update profile: %w", err)
+		if update.AvatarMediaID.Present {
+			if update.AvatarMediaID.Null {
+				update.AvatarURL = UpdateValue{Present: true, Null: true}
+			} else {
+				var outputKey *string
+				err := tx.QueryRow(ctx, `
+					SELECT "outputKey" FROM "MediaAsset"
+					WHERE "id" = $1 AND "ownerId" = $2 AND "purpose" = 'AVATAR'
+					  AND "status" = 'READY' AND "outputKey" IS NOT NULL AND "purgedAt" IS NULL
+					FOR UPDATE`, update.AvatarMediaID.Text, userID).Scan(&outputKey)
+				if errors.Is(err, pgx.ErrNoRows) || outputKey == nil {
+					return httpx.ValidationMessage("avatarMediaId must reference a READY avatar upload owned by the current user.")
+				}
+				if err != nil {
+					return fmt.Errorf("resolve avatar media: %w", err)
+				}
+				update.AvatarURL = UpdateValue{Present: true, Text: s.mediaBase + "/" + *outputKey}
+			}
+		}
+
+		sets := make([]string, 0, 7)
+		args := make([]any, 0, 7)
+		if update.DisplayName.Present {
+			args = append(args, nullableTrim(update.DisplayName.Text))
+			sets = append(sets, fmt.Sprintf(`"displayName" = $%d`, len(args)))
+		}
+		if update.Bio.Present {
+			args = append(args, update.Bio.pointer())
+			sets = append(sets, fmt.Sprintf(`"bio" = $%d`, len(args)))
+		}
+		if update.AvatarURL.Present {
+			args = append(args, update.AvatarURL.pointer())
+			sets = append(sets, fmt.Sprintf(`"avatarUrl" = $%d`, len(args)))
+		}
+		if update.AvatarMediaID.Present {
+			args = append(args, update.AvatarMediaID.pointer())
+			sets = append(sets, fmt.Sprintf(`"avatarMediaId" = $%d`, len(args)))
+		} else if update.AvatarURL.Present {
+			args = append(args, nil)
+			sets = append(sets, fmt.Sprintf(`"avatarMediaId" = $%d`, len(args)))
+		}
+		if update.Username.Present {
+			args = append(args, update.Username.pointer())
+			sets = append(sets, fmt.Sprintf(`"username" = $%d`, len(args)))
+		}
+		if update.MessagingPrivacy.Present {
+			args = append(args, update.MessagingPrivacy.Text)
+			sets = append(sets, fmt.Sprintf(`"messagingPrivacy" = $%d`, len(args)))
+		}
+		args = append(args, now)
+		sets = append(sets, fmt.Sprintf(`"updatedAt" = $%d`, len(args)))
+		args = append(args, userID)
+
+		row := tx.QueryRow(ctx,
+			`UPDATE "User" SET `+joinComma(sets)+` WHERE "id" = $`+fmt.Sprint(len(args))+` RETURNING `+UserColumns,
+			args...)
+		user, err := ScanUser(row)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return httpx.NewError(http.StatusNotFound, httpx.CodeNotFound, "User not found.")
+			}
+			return fmt.Errorf("update profile: %w", err)
+		}
+		if avatarChange && oldMediaID != nil {
+			var newMediaID *string
+			if update.AvatarMediaID.Present && !update.AvatarMediaID.Null {
+				value := update.AvatarMediaID.Text
+				newMediaID = &value
+			}
+			if newMediaID == nil || *newMediaID != *oldMediaID {
+				if err := media.ScheduleDeleteTx(ctx, tx, *oldMediaID, now, s.cleanupRetention); err != nil {
+					return err
+				}
+			}
+		}
+		result = user
+		return nil
+	})
+	if err != nil {
+		return SafeUser{}, err
 	}
-	return ToSafeUser(user), nil
+	return ToSafeUser(result), nil
 }
 
 // SessionView is a refresh token (active session) belonging to the caller.

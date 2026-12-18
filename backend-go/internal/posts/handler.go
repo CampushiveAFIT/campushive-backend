@@ -20,8 +20,8 @@ type Handler struct {
 	service *Service
 }
 
-func NewHandler(db *database.DB) *Handler {
-	return &Handler{service: NewService(db)}
+func NewHandler(db *database.DB, opts ...Option) *Handler {
+	return &Handler{service: NewService(db, opts...)}
 }
 
 func (h *Handler) Register(posts, comments, users, universities, communities, hashtags chi.Router) {

@@ -3,11 +3,15 @@ package posts
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 
 	"campus-hive/backend-go/internal/database"
+	"campus-hive/backend-go/internal/httpx"
+	"campus-hive/backend-go/internal/media"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -27,38 +31,36 @@ const (
 
 // MediaAttachmentView is the public projection of a PostMedia row.
 type MediaAttachmentView struct {
-	ID        string `json:"id"`
-	URL       string `json:"url"`
-	Type      string `json:"type"`
-	SortOrder int    `json:"sortOrder"`
-	Width     *int   `json:"width"`
-	Height    *int   `json:"height"`
+	ID        string  `json:"id"`
+	URL       string  `json:"url"`
+	Type      string  `json:"type"`
+	SortOrder int     `json:"sortOrder"`
+	Width     *int    `json:"width"`
+	Height    *int    `json:"height"`
+	MediaID   *string `json:"mediaId,omitempty"`
 }
 
-// MediaInput is one attachment supplied by the client (already hosted URL).
+// MediaInput is one attachment supplied by the client. New clients send a
+// mediaId from the upload flow; legacy clients may still send an HTTPS URL.
 type MediaInput struct {
-	URL    string `json:"url"`
-	Type   string `json:"type"`
-	Width  *int   `json:"width"`
-	Height *int   `json:"height"`
+	MediaID *string `json:"mediaId,omitempty"`
+	URL     string  `json:"url,omitempty"`
+	Type    string  `json:"type,omitempty"`
+	Width   *int    `json:"width,omitempty"`
+	Height  *int    `json:"height,omitempty"`
 }
 
-// ParseMediaInput decodes a media array from a raw JSON property.
-// nil raw → nil (absent). Empty array → empty non-nil slice.
-// Invalid JSON → error for the handler to map to 400.
 func ParseMediaInput(raw json.RawMessage) ([]MediaInput, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil, nil
 	}
 	var items []MediaInput
 	if err := json.Unmarshal(raw, &items); err != nil {
-		return nil, fmt.Errorf("media must be an array of {url, type?}")
+		return nil, fmt.Errorf("media must be an array of {mediaId, url, type?}")
 	}
 	return items, nil
 }
 
-// ValidateMediaInputs enforces HTTPS-only URLs, known types, and count/size caps.
-// Returns a list of human-readable error messages (empty when valid).
 func ValidateMediaInputs(items []MediaInput) []string {
 	var msgs []string
 	if len(items) == 0 {
@@ -67,8 +69,32 @@ func ValidateMediaInputs(items []MediaInput) []string {
 	if len(items) > maxMediaPerPost {
 		msgs = append(msgs, fmt.Sprintf("media must have at most %d attachments.", maxMediaPerPost))
 	}
+	seenMediaIDs := make(map[string]struct{}, len(items))
 	for i, m := range items {
 		prefix := fmt.Sprintf("media[%d]", i)
+		hasMediaID := m.MediaID != nil
+		mediaID := ""
+		if hasMediaID {
+			mediaID = strings.TrimSpace(*m.MediaID)
+			if mediaID == "" {
+				msgs = append(msgs, prefix+".mediaId must not be empty.")
+			} else if _, err := uuid.Parse(mediaID); err != nil {
+				msgs = append(msgs, prefix+".mediaId must be a UUID.")
+			} else if _, duplicate := seenMediaIDs[mediaID]; duplicate {
+				msgs = append(msgs, prefix+".mediaId must not be duplicated.")
+			} else {
+				seenMediaIDs[mediaID] = struct{}{}
+			}
+			if strings.TrimSpace(m.URL) != "" {
+				msgs = append(msgs, prefix+".url must not be provided with mediaId.")
+			}
+			switch strings.ToUpper(strings.TrimSpace(m.Type)) {
+			case "", MediaTypeImage, MediaTypeVideo:
+			default:
+				msgs = append(msgs, prefix+".type must be IMAGE or VIDEO.")
+			}
+			continue
+		}
 		u := strings.TrimSpace(m.URL)
 		if u == "" {
 			msgs = append(msgs, prefix+".url must not be empty.")
@@ -106,49 +132,149 @@ func ValidateMediaInputs(items []MediaInput) []string {
 	return msgs
 }
 
-// NormalizeMedia returns cleaned inputs ready for persistence.
 func NormalizeMedia(items []MediaInput) []MediaInput {
 	out := make([]MediaInput, 0, len(items))
 	for _, m := range items {
 		typ := strings.ToUpper(strings.TrimSpace(m.Type))
-		if typ == "" {
+		var mediaID *string
+		if m.MediaID != nil {
+			trimmed := strings.TrimSpace(*m.MediaID)
+			mediaID = &trimmed
+		} else if typ == "" {
 			typ = MediaTypeImage
 		}
 		out = append(out, MediaInput{
-			URL:    strings.TrimSpace(m.URL),
-			Type:   typ,
-			Width:  m.Width,
-			Height: m.Height,
+			MediaID: mediaID,
+			URL:     strings.TrimSpace(m.URL),
+			Type:    typ,
+			Width:   m.Width,
+			Height:  m.Height,
 		})
 	}
 	return out
 }
 
-// syncPostMedia replaces the post's media rows. Pass nil/empty to clear.
-func (s *Service) syncPostMedia(ctx context.Context, tx pgx.Tx, postID string, items []MediaInput) error {
+type resolvedMediaRow struct {
+	URL     string
+	Type    string
+	Width   *int
+	Height  *int
+	MediaID *string
+}
+
+func (s *Service) syncPostMedia(ctx context.Context, tx pgx.Tx, postID, authorID string, items []MediaInput) error {
+	oldRows, err := tx.Query(ctx, `
+		SELECT "mediaId" FROM "PostMedia"
+		WHERE "postId" = $1 AND "mediaId" IS NOT NULL
+		FOR UPDATE`, postID)
+	if err != nil {
+		return fmt.Errorf("load existing post media: %w", err)
+	}
+	var oldMediaIDs []string
+	for oldRows.Next() {
+		var id string
+		if err := oldRows.Scan(&id); err != nil {
+			oldRows.Close()
+			return fmt.Errorf("scan existing post media: %w", err)
+		}
+		oldMediaIDs = append(oldMediaIDs, id)
+	}
+	oldRows.Close()
+	if err := oldRows.Err(); err != nil {
+		return fmt.Errorf("iterate existing post media: %w", err)
+	}
 	if _, err := tx.Exec(ctx,
 		`DELETE FROM "PostMedia" WHERE "postId" = $1`, postID); err != nil {
 		return fmt.Errorf("clear post media: %w", err)
 	}
+
+	resolved := make([]resolvedMediaRow, 0, len(items))
+	newMediaIDs := make(map[string]struct{}, len(items))
 	for i, m := range items {
+		row := resolvedMediaRow{MediaID: m.MediaID, URL: m.URL, Type: m.Type, Width: m.Width, Height: m.Height}
+		if m.MediaID != nil {
+			mediaID := strings.TrimSpace(*m.MediaID)
+			row.MediaID = &mediaID
+			if _, duplicate := newMediaIDs[mediaID]; duplicate {
+				return httpx.ValidationMessage(fmt.Sprintf("media[%d].mediaId must not be duplicated.", i))
+			}
+			var ownerID, purpose, status string
+			var outputKey, contentType *string
+			var assetWidth, assetHeight *int
+			var assetUUID string
+			err := tx.QueryRow(ctx, `
+				SELECT a."id", a."ownerId", a."purpose", a."status", a."outputKey", a."contentType", a."width", a."height"
+				FROM "MediaAsset" a
+				WHERE a."id" = $1 AND a."purgedAt" IS NULL
+				FOR UPDATE`, mediaID).Scan(&assetUUID, &ownerID, &purpose, &status, &outputKey, &contentType, &assetWidth, &assetHeight)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return httpx.NewError(http.StatusNotFound, httpx.CodeNotFound, "Media not found.")
+			}
+			if err != nil {
+				return fmt.Errorf("load post media %d: %w", i, err)
+			}
+			if ownerID != authorID {
+				return httpx.Forbidden("You do not have permission to use this media.")
+			}
+			if status != "READY" || outputKey == nil {
+				return httpx.ValidationMessage(fmt.Sprintf("media[%d].mediaId must reference a READY media upload.", i))
+			}
+			assetType := MediaTypeImage
+			if purpose == media.PurposePostVideo {
+				assetType = MediaTypeVideo
+			} else if purpose != media.PurposePostImage {
+				return httpx.ValidationMessage(fmt.Sprintf("media[%d].mediaId cannot be attached to a post.", i))
+			}
+			if row.Type == "" {
+				row.Type = assetType
+			}
+			if row.Type != assetType {
+				return httpx.ValidationMessage(fmt.Sprintf("media[%d].type does not match the uploaded media.", i))
+			}
+			var attachedElsewhere bool
+			if err := tx.QueryRow(ctx, `
+				SELECT EXISTS(SELECT 1 FROM "PostMedia" WHERE "mediaId" = $1 AND "postId" <> $2)`,
+				mediaID, postID).Scan(&attachedElsewhere); err != nil {
+				return fmt.Errorf("check media usage: %w", err)
+			}
+			if attachedElsewhere {
+				return httpx.NewError(http.StatusConflict, httpx.CodeConflict, "Media is already attached to another post.")
+			}
+			row.URL = s.mediaURL(*outputKey)
+			row.Width = assetWidth
+			row.Height = assetHeight
+			newMediaIDs[mediaID] = struct{}{}
+			_ = contentType
+			_ = assetUUID
+		}
+		resolved = append(resolved, row)
+	}
+	for i, m := range resolved {
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO "PostMedia" ("id","postId","url","type","sortOrder","width","height","createdAt")
-			VALUES ($1,$2,$3,$4,$5,$6,$7,NOW())`,
-			uuid.NewString(), postID, m.URL, m.Type, i, m.Width, m.Height); err != nil {
+			INSERT INTO "PostMedia" ("id","postId","url","type","sortOrder","width","height","mediaId","createdAt")
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW())`,
+			uuid.NewString(), postID, m.URL, m.Type, i, m.Width, m.Height, m.MediaID); err != nil {
 			return fmt.Errorf("insert media %d: %w", i, err)
+		}
+	}
+	for _, oldID := range oldMediaIDs {
+		if _, kept := newMediaIDs[oldID]; kept {
+			continue
+		}
+		if err := media.ScheduleDeleteTx(ctx, tx, oldID, s.now(), s.cleanupRetention); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// mediaForPosts batch-loads attachments for a page of posts, ordered by sortOrder.
 func mediaForPosts(ctx context.Context, db *database.DB, postIDs []string) (map[string][]MediaAttachmentView, error) {
 	out := make(map[string][]MediaAttachmentView, len(postIDs))
 	if len(postIDs) == 0 {
 		return out, nil
 	}
 	rows, err := db.Pool.Query(ctx, `
-		SELECT pm."postId", pm."id", pm."url", pm."type", pm."sortOrder", pm."width", pm."height"
+		SELECT pm."postId", pm."id", pm."url", pm."type", pm."sortOrder", pm."width", pm."height", pm."mediaId"
 		FROM "PostMedia" pm
 		WHERE pm."postId" = ANY($1)
 		ORDER BY pm."postId", pm."sortOrder" ASC, pm."id" ASC`, postIDs)
@@ -160,7 +286,8 @@ func mediaForPosts(ctx context.Context, db *database.DB, postIDs []string) (map[
 		var pid, id, url, typ string
 		var sortOrder int
 		var width, height *int
-		if err := rows.Scan(&pid, &id, &url, &typ, &sortOrder, &width, &height); err != nil {
+		var mediaID *string
+		if err := rows.Scan(&pid, &id, &url, &typ, &sortOrder, &width, &height, &mediaID); err != nil {
 			return nil, fmt.Errorf("scan media: %w", err)
 		}
 		out[pid] = append(out[pid], MediaAttachmentView{
@@ -170,12 +297,12 @@ func mediaForPosts(ctx context.Context, db *database.DB, postIDs []string) (map[
 			SortOrder: sortOrder,
 			Width:     width,
 			Height:    height,
+			MediaID:   mediaID,
 		})
 	}
 	return out, rows.Err()
 }
 
-// DecorateMedia sets Media on each PostView (batch-loaded; empty slice when none).
 func DecorateMedia(ctx context.Context, db *database.DB, items []PostView) error {
 	if len(items) == 0 {
 		return nil
@@ -198,7 +325,6 @@ func DecorateMedia(ctx context.Context, db *database.DB, items []PostView) error
 	return nil
 }
 
-// decorateWithTagsAndMedia runs both batch loaders.
 func decorateWithTagsAndMedia(ctx context.Context, db *database.DB, items []PostView) error {
 	if err := DecorateTags(ctx, db, items); err != nil {
 		return err

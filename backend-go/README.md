@@ -36,6 +36,19 @@ Every variable is read from the environment; `.env` is loaded when present. See
 | `AUTO_MIGRATE` | `false` | apply migrations on boot |
 | `LOG_LEVEL` | `info` | |
 | `EMAIL_FROM`, `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_USER`, `EMAIL_PASSWORD` | | SMTP delivery |
+| `MEDIA_STORAGE_DRIVER` | `local` | `local` or `s3` (S3-compatible) |
+| `MEDIA_LOCAL_DIR` | `var/media` | persistent directory for local media |
+| `MEDIA_SIGNING_SECRET` | dev fallback | required in production; HMAC key for local signed upload URLs |
+| `MEDIA_PUBLIC_BASE_URL` | `http://localhost:<PORT>/api/v1/media-files` | canonical public URL prefix |
+| `MEDIA_UPLOAD_TTL_SEC` | `600` | upload grant lifetime |
+| `MEDIA_MAX_AVATAR_BYTES` | `5242880` | avatar upload limit |
+| `MEDIA_MAX_IMAGE_BYTES` | `10485760` | post image upload limit |
+| `MEDIA_MAX_VIDEO_BYTES` | `104857600` | post video upload limit |
+| `MEDIA_MAX_PIXELS` | `16000000` | decoded image pixel cap |
+| `MEDIA_MAX_DIMENSION` | `8192` | decoded image width/height cap |
+| `MEDIA_CLEANUP_RETENTION_SEC` | `86400` | delay before deleted objects are purged |
+| `MEDIA_SWEEP_INTERVAL_SEC` | `60` | expiry/orphan cleanup cadence |
+| `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_FORCE_PATH_STYLE` | | required when `MEDIA_STORAGE_DRIVER=s3`; bucket can remain private |
 
 ## Commands
 
@@ -66,7 +79,58 @@ A failed migration leaves the database dirty. Fix the cause, then either
 `make migrate-force` (clears the recorded version and re-applies from scratch) or
 drop the database and re-apply.
 
-### Schema parity
+### Media uploads
+
+Authenticated clients never send binary media to JSON endpoints. They request an
+upload grant, PUT bytes to the returned URL, complete the upload, and then wait
+for processing to reach `READY`:
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/v1/users/me/avatar-upload` | create an avatar grant (`contentType`, `sizeBytes`) |
+| `POST /api/v1/users/me/avatar-upload/complete` | verify and queue an uploaded avatar (`uploadId`) |
+| `GET /api/v1/users/me/avatar-upload/{id}` | poll upload/processing status |
+| `DELETE /api/v1/users/me/avatar-upload/{id}` | delete an unused avatar upload |
+| `POST /api/v1/media/uploads` | create a post media grant (`purpose`, `contentType`, `sizeBytes`) |
+| `POST /api/v1/media/uploads/{id}/complete` | verify and queue a post image/video |
+| `GET /api/v1/media/uploads/{id}` | poll upload/processing status |
+| `DELETE /api/v1/media/uploads/{id}` | delete an unused upload |
+| `PUT /api/v1/media-storage/{key}` | local-driver signed upload URL (S3 uses a presigned S3 URL) |
+| `GET /api/v1/media-files/{key}` | public serving of normalized outputs and thumbnails |
+
+Attach a `READY` avatar with `PATCH /api/v1/users/me` using `avatarMediaId` (or
+`null` to clear it). Attach post images/videos through the existing `media`
+array using `{ "mediaId": "..." }`; each upload is owned by the caller, can be
+used once, and must match the purpose (avatar uploads cannot be attached to
+posts).
+
+Security and lifecycle model:
+
+- Upload keys are random, validated, and never client-chosen. Local upload URLs
+  are short-lived HMAC-signed grants bound to key, content type, byte limit and
+  expiry; S3 grants are presigned PUT URLs. Re-uploading an existing object is
+  rejected by the local driver.
+- Completion verifies ownership, active account state, expiry, actual object
+  presence/size, magic bytes/content type consistency, pixel/dimension limits,
+  and animated image rejection. Invalid uploads are marked `FAILED` and their
+  objects are deleted.
+- Images are decoded with pixel caps, metadata/EXIF stripped, and re-encoded as
+  bounded JPEG outputs plus thumbnails. Videos retain their uploaded format
+  (MP4/MOV metadata is parsed when available); there is no transcoding.
+- Public files are only served for `READY`, non-purged outputs/thumbnails.
+  Published outputs use immutable cache headers and `nosniff`.
+- Replacing an avatar, removing post media, or deleting a post schedules the
+  old media for deletion. A background sweep expires stale grants, fails stale
+  processing jobs, and purges scheduled objects after
+  `MEDIA_CLEANUP_RETENTION_SEC`.
+- JSON requests stay bounded by `MAX_BODY_BYTES`; local signed media PUTs are
+  allowed up to the largest configured media limit.
+- In local mode `MEDIA_LOCAL_DIR` must be persistent and shared by all API
+  instances; in production also set a strong `MEDIA_SIGNING_SECRET`. In S3 mode
+  provide the bucket credentials and set `MEDIA_PUBLIC_BASE_URL` to the public
+  API media prefix.
+
+## Schema parity
 
 `cmd/schemadiff` compares two live databases across enums, tables, columns,
 indexes and constraints:
@@ -114,6 +178,7 @@ internal/graph      social follow and block graph
 internal/httpx      envelopes, strict JSON, middleware, pagination
 internal/httpserver router, middleware chain, health check, docs
 internal/logging    logger and request context
+internal/media      media storage adapters, validation, processing and upload handlers
 internal/messaging  1:1 conversations, idempotent messaging, and unread tracking
 internal/migrations embedded SQL and golang-migrate plumbing
 internal/notifications notifications list, unread tracking, and preferences
@@ -158,6 +223,10 @@ internal/validate   request validation utilities
 | `POST`, `DELETE /api/v1/posts/{id}/like` | likes |
 | `POST`, `GET /api/v1/posts/{id}/comments` | comments |
 | `PATCH`, `DELETE /api/v1/comments/{id}` | comment author/owner actions |
+| `POST /api/v1/users/me/avatar-upload`, `/complete`, `GET`/`DELETE .../{id}` | avatar upload lifecycle |
+| `POST /api/v1/media/uploads`, `/complete`, `GET`/`DELETE .../{id}` | post media upload lifecycle |
+| `PUT /api/v1/media-storage/{key}` | signed local upload grant target |
+| `GET /api/v1/media-files/{key}` | public normalized media/thumbnail serving |
 
 Every Slice 2 route is protected by the access-token guard and applies the
 same visibility rules as the NestJS reference (`post.visibility`, community and

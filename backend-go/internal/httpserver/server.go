@@ -7,16 +7,18 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"campus-hive/backend-go/internal/config"
 	"campus-hive/backend-go/internal/database"
 	"campus-hive/backend-go/internal/httpx"
 	"campus-hive/backend-go/internal/logging"
+	"campus-hive/backend-go/internal/media"
 	"campus-hive/backend-go/internal/openapi"
 	"campus-hive/backend-go/internal/ratelimit"
-	"campus-hive/backend-go/internal/redisx"
 	"campus-hive/backend-go/internal/realtime"
+	"campus-hive/backend-go/internal/redisx"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -38,25 +40,57 @@ type Options struct {
 	Limiter        *ratelimit.Limiter
 	RegisterRoutes func(api chi.Router, deps Dependencies, document *openapi.Document)
 	Realtime       realtime.Emitter // Optional realtime (Socket.IO) emitter
+	MediaStorage   media.Storage
 }
 
 type Dependencies struct {
-	Config   config.Config
-	Logger   *slog.Logger
-	DB       *database.DB
-	Redis    *redisx.Client
-	Limiter  *ratelimit.Limiter
-	Realtime realtime.Emitter
+	Config       config.Config
+	Logger       *slog.Logger
+	DB           *database.DB
+	Redis        *redisx.Client
+	Limiter      *ratelimit.Limiter
+	Realtime     realtime.Emitter
+	MediaStorage media.Storage
 }
 
 type Server struct {
-	cfg       config.Config
-	logger    *slog.Logger
-	router    *chi.Mux
-	docs      *openapi.Document
-	health    *HealthChecker
-	httpSrv   *http.Server
-	realtime  realtime.Emitter
+	cfg      config.Config
+	logger   *slog.Logger
+	router   *chi.Mux
+	docs     *openapi.Document
+	health   *HealthChecker
+	httpSrv  *http.Server
+	realtime realtime.Emitter
+}
+
+func maxMediaUploadBytes(cfg config.MediaCfg) int64 {
+	limit := cfg.MaxVideoBytes
+	if cfg.MaxImageBytes > limit {
+		limit = cfg.MaxImageBytes
+	}
+	if cfg.MaxAvatarBytes > limit {
+		limit = cfg.MaxAvatarBytes
+	}
+	if limit <= 0 {
+		limit = config.DefaultMediaMaxVideoBytes
+	}
+	return limit
+}
+
+func mediaAwareBodyLimit(jsonLimit, mediaUploadLimit int64) func(http.Handler) http.Handler {
+	standard := httpx.BodyLimit(jsonLimit)
+	mediaUpload := httpx.BodyLimit(mediaUploadLimit)
+	return func(next http.Handler) http.Handler {
+		standardHandler := standard(next)
+		mediaHandler := mediaUpload(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/v1/media-storage/") {
+				mediaHandler.ServeHTTP(w, r)
+				return
+			}
+			standardHandler.ServeHTTP(w, r)
+		})
+	}
 }
 
 func New(opts Options) *Server {
@@ -66,14 +100,14 @@ func New(opts Options) *Server {
 	router.Use(httpx.AccessLog(opts.Config.TrustProxy))
 	router.Use(httpx.SecurityHeaders)
 	router.Use(httpx.CORS(opts.Config.CORSOrigins, corsMaxAge))
-	router.Use(httpx.BodyLimit(opts.Config.MaxBodyBytes))
+	router.Use(mediaAwareBodyLimit(opts.Config.MaxBodyBytes, maxMediaUploadBytes(opts.Config.Media)))
 	router.Use(httpx.PreParseBody)
 	router.Use(httpx.Recover)
 
 	srv := &Server{
-		cfg:      opts.Config,
-		logger:   opts.Logger,
-		router:   router,
+		cfg:    opts.Config,
+		logger: opts.Logger,
+		router: router,
 		docs: openapi.New(
 			"Campus Hive API",
 			"1.0",
@@ -109,12 +143,13 @@ func New(opts Options) *Server {
 	api := chi.NewRouter()
 	if opts.RegisterRoutes != nil {
 		opts.RegisterRoutes(api, Dependencies{
-			Config:   opts.Config,
-			Logger:   opts.Logger,
-			DB:       opts.DB,
-			Redis:    opts.Redis,
-			Limiter:  opts.Limiter,
-			Realtime: opts.Realtime,
+			Config:       opts.Config,
+			Logger:       opts.Logger,
+			DB:           opts.DB,
+			Redis:        opts.Redis,
+			Limiter:      opts.Limiter,
+			Realtime:     opts.Realtime,
+			MediaStorage: opts.MediaStorage,
 		}, srv.docs)
 	}
 	router.Mount("/api/v1", api)

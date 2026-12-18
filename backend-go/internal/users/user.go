@@ -36,6 +36,7 @@ type User struct {
 	Username           *string
 	DisplayName        *string
 	AvatarURL          *string
+	AvatarMediaID      *string
 	Bio                *string
 	Role               Role
 	VerificationStatus VerificationStatus
@@ -61,6 +62,7 @@ type SafeUser struct {
 	EmailVerifiedAt    *time.Time         `json:"emailVerifiedAt"`
 	CreatedAt          time.Time          `json:"createdAt"`
 	UpdatedAt          time.Time          `json:"updatedAt"`
+	AvatarMediaID      *string            `json:"avatarMediaId,omitempty"`
 }
 
 func ToSafeUser(user User) SafeUser {
@@ -77,10 +79,11 @@ func ToSafeUser(user User) SafeUser {
 		EmailVerifiedAt:    user.EmailVerifiedAt,
 		CreatedAt:          user.CreatedAt,
 		UpdatedAt:          user.UpdatedAt,
+		AvatarMediaID:      user.AvatarMediaID,
 	}
 }
 
-const UserColumns = `"id", "email", "passwordHash", "username", "displayName", "avatarUrl", "bio", "role", "verificationStatus", "messagingPrivacy", "isActive", "emailVerifiedAt", "createdAt", "updatedAt"`
+const UserColumns = `"id", "email", "passwordHash", "username", "displayName", "avatarUrl", "avatarMediaId", "bio", "role", "verificationStatus", "messagingPrivacy", "isActive", "emailVerifiedAt", "createdAt", "updatedAt"`
 
 func ScanUser(row interface{ Scan(...any) error }) (User, error) {
 	var user User
@@ -91,6 +94,7 @@ func ScanUser(row interface{ Scan(...any) error }) (User, error) {
 		&user.Username,
 		&user.DisplayName,
 		&user.AvatarURL,
+		&user.AvatarMediaID,
 		&user.Bio,
 		&user.Role,
 		&user.VerificationStatus,

@@ -13,6 +13,7 @@ import (
 	"campus-hive/backend-go/internal/database"
 	"campus-hive/backend-go/internal/httpserver"
 	"campus-hive/backend-go/internal/logging"
+	"campus-hive/backend-go/internal/media"
 	"campus-hive/backend-go/internal/migrations"
 	"campus-hive/backend-go/internal/outbox"
 	"campus-hive/backend-go/internal/push"
@@ -67,6 +68,12 @@ func run() error {
 
 	limiter := ratelimit.New(redisClient.Redis(), logger)
 
+	mediaStorage, err := media.NewStorage(cfg.Media)
+	if err != nil {
+		return fmt.Errorf("init media storage: %w", err)
+	}
+	mediaProcessor := media.NewProcessor(db, mediaStorage, cfg.Media, logger)
+
 	// Create token service for JWT verification
 	tokenService := auth.NewTokenService(cfg.JWT)
 
@@ -87,6 +94,7 @@ func run() error {
 		Limiter:        limiter,
 		RegisterRoutes: registerRoutes,
 		Realtime:       realtimeServer,
+		MediaStorage:   mediaStorage,
 	})
 
 	// Start realtime server background goroutine
@@ -101,6 +109,7 @@ func run() error {
 		pollInterval = 2 * time.Second
 	}
 	go outboxProcessor.Run(rootCtx, pollInterval, 100)
+	go mediaProcessor.Run(rootCtx, time.Second)
 
 	return server.Run(rootCtx)
 }

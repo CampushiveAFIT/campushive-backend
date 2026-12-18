@@ -162,12 +162,13 @@ type ProfileUpdate struct {
 	DisplayName      UpdateValue
 	Bio              UpdateValue
 	AvatarURL        UpdateValue
+	AvatarMediaID    UpdateValue
 	Username         UpdateValue
 	MessagingPrivacy UpdateValue
 }
 
 func (u ProfileUpdate) empty() bool {
-	return !u.DisplayName.Present && !u.Bio.Present && !u.AvatarURL.Present && !u.Username.Present && !u.MessagingPrivacy.Present
+	return !u.DisplayName.Present && !u.Bio.Present && !u.AvatarURL.Present && !u.AvatarMediaID.Present && !u.Username.Present && !u.MessagingPrivacy.Present
 }
 
 // reservedUsernames are handles that cannot be claimed by any user.
@@ -186,13 +187,14 @@ var reservedUsernames = map[string]bool{
 var usernamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9_-]{1,28}[a-z0-9])?$`)
 
 func DecodeProfileUpdate(r *http.Request) (ProfileUpdate, error) {
-	body, err := httpx.DecodeBody(r, "displayName", "bio", "avatarUrl", "username", "messagingPrivacy")
+	body, err := httpx.DecodeBody(r, "displayName", "bio", "avatarUrl", "avatarMediaId", "username", "messagingPrivacy")
 	if err != nil {
 		return ProfileUpdate{}, err
 	}
 	displayName := body.String("displayName").Transform(validate.Trim).Optional()
 	bio := body.String("bio").Optional()
 	avatarURL := body.String("avatarUrl").Optional()
+	avatarMediaID := body.String("avatarMediaId").Optional()
 	username := body.String("username").Optional()
 	messagingPrivacy := body.String("messagingPrivacy").Transform(func(value string) string {
 		return strings.ToUpper(strings.TrimSpace(value))
@@ -206,6 +208,11 @@ func DecodeProfileUpdate(r *http.Request) (ProfileUpdate, error) {
 	errors.IsString(bio)
 	errors.MaxLength(avatarURL, 2048)
 	errors.URL(avatarURL)
+	errors.IsString(avatarMediaID)
+	errors.UUID(avatarMediaID, 0, "")
+	if avatarURL.Present() && avatarMediaID.Present() {
+		errors.Add("avatarUrl and avatarMediaId may not be combined")
+	}
 	if messagingPrivacy.Present() && !messagingPrivacy.IsNull {
 		switch MessagingPrivacy(strings.ToUpper(strings.TrimSpace(messagingPrivacy.Value()))) {
 		case MessagingPrivacyAnyone, MessagingPrivacyFollowers, MessagingPrivacyUniversity:
@@ -224,6 +231,7 @@ func DecodeProfileUpdate(r *http.Request) (ProfileUpdate, error) {
 		DisplayName:      updateValue(displayName),
 		Bio:              updateValue(bio),
 		AvatarURL:        updateValue(avatarURL),
+		AvatarMediaID:    updateValue(avatarMediaID),
 		Username:         updateValue(username),
 		MessagingPrivacy: updateValue(messagingPrivacy),
 	}, nil

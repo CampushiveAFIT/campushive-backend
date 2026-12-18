@@ -1,6 +1,8 @@
 package routes
 
 import (
+	"time"
+
 	"campus-hive/backend-go/internal/auth"
 	"campus-hive/backend-go/internal/communities"
 	"campus-hive/backend-go/internal/email"
@@ -9,6 +11,7 @@ import (
 	"campus-hive/backend-go/internal/graph"
 	"campus-hive/backend-go/internal/httpserver"
 	"campus-hive/backend-go/internal/identity"
+	"campus-hive/backend-go/internal/media"
 	"campus-hive/backend-go/internal/messaging"
 	"campus-hive/backend-go/internal/moderation"
 	"campus-hive/backend-go/internal/notifications"
@@ -28,11 +31,27 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	sender := email.NewLoggerSender(deps.Config.Email, deps.Logger)
 	authService := auth.NewService(deps.DB, tokens, sender, deps.Config, deps.Logger)
 	authHandler := auth.NewHandler(authService, auth.NewLimiter(deps.Limiter, deps.Logger))
-	userHandler := users.NewHandler(users.NewService(deps.DB))
+	mediaStorage := deps.MediaStorage
+	if mediaStorage == nil {
+		var storageErr error
+		mediaStorage, storageErr = media.NewStorage(deps.Config.Media)
+		if storageErr != nil {
+			deps.Logger.Error("media storage is not configured", "error", storageErr.Error())
+		}
+	}
+	mediaService := media.NewService(deps.DB, mediaStorage, deps.Config.Media, deps.Logger)
+	mediaHandler := media.NewHandler(mediaService, deps.Limiter)
+	userHandler := users.NewHandler(users.NewService(deps.DB,
+		users.WithMediaPublicBase(mediaService.PublicBaseURL()),
+		users.WithMediaCleanupRetention(time.Duration(mediaService.Config().CleanupRetentionSec)*time.Second),
+	))
 	univHandler := universities.NewHandler(deps.DB)
 	commHandler := communities.NewHandler(deps.DB)
 	graphHandler := graph.NewHandler(deps.DB)
-	postsHandler := posts.NewHandler(deps.DB)
+	postsHandler := posts.NewHandler(deps.DB,
+		posts.WithMediaPublicBase(mediaService.PublicBaseURL()),
+		posts.WithMediaCleanupRetention(time.Duration(mediaService.Config().CleanupRetentionSec)*time.Second),
+	)
 	pushService := push.NewService(deps.DB, deps.Config.WebPush, deps.Logger)
 	pushHandler := push.NewHandler(pushService)
 	notifHandler := notifications.NewHandler(deps.DB, deps.Realtime, pushService)
@@ -50,6 +69,7 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	// reference, so each shared prefix is mounted once with its guard.
 	guard := identity.Authenticate(auth.NewActiveAccountVerifier(tokens, deps.DB))
 	usersAPI := routex.Authed(api, "/users", guard)
+	mediaAPI := routex.Authed(api, "/media", guard)
 	universitiesAPI := routex.Authed(api, "/universities", guard)
 	communitiesAPI := routex.Authed(api, "/communities", guard)
 	postsAPI := routex.Authed(api, "/posts", guard)
@@ -68,6 +88,9 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 
 	authHandler.Register(api, tokens)
 	userHandler.Register(usersAPI)
+	mediaHandler.RegisterAvatar(usersAPI)
+	mediaHandler.RegisterMedia(mediaAPI)
+	mediaHandler.RegisterPublic(api, mediaStorage)
 	univHandler.Register(universitiesAPI, usersAPI)
 	commHandler.Register(communitiesAPI)
 	graphHandler.Register(usersAPI)
