@@ -146,26 +146,30 @@ func seedRealtimeUser(t *testing.T, db *database.DB, role string) string {
 }
 
 type memoryDisconnectBus struct {
-	mu           sync.Mutex
-	subscribers  []chan string
-	publishErr   error
-	subscribeErr error
+	mu                sync.Mutex
+	subscribers       []chan string
+	publishErr        error
+	subscribeErr      error
+	subscribeFailures int
+	successfulSubs    int
+	dropPublishes     bool
 }
 
 func (b *memoryDisconnectBus) PublishUserDisconnect(ctx context.Context, userID string) error {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.publishErr != nil {
-		err := b.publishErr
-		b.mu.Unlock()
-		return err
+		return b.publishErr
 	}
-	subscribers := append([]chan string(nil), b.subscribers...)
-	b.mu.Unlock()
-	for _, subscriber := range subscribers {
+	if b.dropPublishes {
+		return nil
+	}
+	for _, subscriber := range b.subscribers {
 		select {
 		case subscriber <- userID:
 		case <-ctx.Done():
 			return ctx.Err()
+		default:
 		}
 	}
 	return nil
@@ -174,14 +178,27 @@ func (b *memoryDisconnectBus) PublishUserDisconnect(ctx context.Context, userID 
 func (b *memoryDisconnectBus) SubscribeUserDisconnects(ctx context.Context) (<-chan string, error) {
 	channel := make(chan string, 1)
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.subscribeErr != nil {
-		err := b.subscribeErr
-		b.mu.Unlock()
-		return nil, err
+		return nil, b.subscribeErr
+	}
+	if b.subscribeFailures > 0 {
+		b.subscribeFailures--
+		return nil, errors.New("temporary subscriber failure")
 	}
 	b.subscribers = append(b.subscribers, channel)
-	b.mu.Unlock()
+	b.successfulSubs++
 	return channel, nil
+}
+
+func (b *memoryDisconnectBus) closeSubscribersAndFailNextSubscribe() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, subscriber := range b.subscribers {
+		close(subscriber)
+	}
+	b.subscribers = nil
+	b.subscribeFailures++
 }
 
 func TestRedisDisconnectFailureKeepsSuspensionGateAndLocalDisconnect(t *testing.T) {
@@ -215,6 +232,110 @@ func TestRedisDisconnectFailureKeepsSuspensionGateAndLocalDisconnect(t *testing.
 	if err := server.EmitNotificationToUser(context.Background(), userID, map[string]string{"id": "n1"}); !errors.Is(err, ErrNotificationRecipientInactive) {
 		t.Fatalf("checked realtime delivery error=%v, want ErrNotificationRecipientInactive", err)
 	}
+}
+
+func TestReconciliationClosesSocketAfterMissedDisconnectEvent(t *testing.T) {
+	testutil.SkipIfNoDatabase(t)
+	testutil.ResetDatabase(t)
+	db := testutil.OpenDB(t)
+	defer db.Close()
+
+	userID := seedRealtimeUser(t, db, "STUDENT")
+	moderatorID := seedRealtimeUser(t, db, "MODERATOR")
+	cfg := testutil.TestConfig(t)
+	tokens := auth.NewTokenService(cfg.JWT)
+	bus := &memoryDisconnectBus{dropPublishes: true}
+
+	remote := NewServerWithDisconnectBus(cfg, tokens, testutil.TestLogger(t), db, bus)
+	remote.reconcileEvery = 20 * time.Millisecond
+	publisher := NewServerWithDisconnectBus(cfg, tokens, testutil.TestLogger(t), db, bus)
+	closed := make(chan struct{})
+	remote.registerConnection(userID, &mockConn{id: "missed-event-socket", ctx: ContextWithUserID(userID), closed: closed})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go remote.listenForUserDisconnects(ctx)
+	waitForSubscribers(t, bus, 1)
+
+	err := moderation.NewService(db, publisher).SuspendUser(ctx, moderatorID, userID, "missed event")
+	if err != nil {
+		t.Fatalf("SuspendUser: %v", err)
+	}
+	awaitClosed(t, closed)
+}
+
+func TestFailedDisconnectPublishEventuallyReconcilesRemoteSocket(t *testing.T) {
+	testutil.SkipIfNoDatabase(t)
+	testutil.ResetDatabase(t)
+	db := testutil.OpenDB(t)
+	defer db.Close()
+
+	userID := seedRealtimeUser(t, db, "STUDENT")
+	moderatorID := seedRealtimeUser(t, db, "MODERATOR")
+	cfg := testutil.TestConfig(t)
+	tokens := auth.NewTokenService(cfg.JWT)
+	bus := &memoryDisconnectBus{publishErr: errors.New("redis unavailable")}
+
+	remote := NewServerWithDisconnectBus(cfg, tokens, testutil.TestLogger(t), db, bus)
+	remote.reconcileEvery = 20 * time.Millisecond
+	publisher := NewServerWithDisconnectBus(cfg, tokens, testutil.TestLogger(t), db, bus)
+	closed := make(chan struct{})
+	remote.registerConnection(userID, &mockConn{id: "publish-failure-socket", ctx: ContextWithUserID(userID), closed: closed})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go remote.listenForUserDisconnects(ctx)
+	waitForSubscribers(t, bus, 1)
+
+	err := moderation.NewService(db, publisher).SuspendUser(ctx, moderatorID, userID, "publish failure")
+	if err == nil {
+		t.Fatal("SuspendUser should report the failed Pub/Sub publish")
+	}
+	awaitClosed(t, closed)
+	var active bool
+	if err := db.Pool.QueryRow(ctx, `SELECT "isActive" FROM "User" WHERE "id"=$1`, userID).Scan(&active); err != nil {
+		t.Fatal(err)
+	}
+	if active {
+		t.Fatal("failed disconnect publish rolled back suspension")
+	}
+}
+
+func TestSubscriberRecoveryReconcilesSocketsAfterMissedDisconnect(t *testing.T) {
+	testutil.SkipIfNoDatabase(t)
+	testutil.ResetDatabase(t)
+	db := testutil.OpenDB(t)
+	defer db.Close()
+
+	userID := seedRealtimeUser(t, db, "STUDENT")
+	moderatorID := seedRealtimeUser(t, db, "MODERATOR")
+	cfg := testutil.TestConfig(t)
+	tokens := auth.NewTokenService(cfg.JWT)
+	bus := &memoryDisconnectBus{dropPublishes: true}
+
+	remote := NewServerWithDisconnectBus(cfg, tokens, testutil.TestLogger(t), db, bus)
+	remote.reconcileEvery = time.Hour
+	publisher := NewServerWithDisconnectBus(cfg, tokens, testutil.TestLogger(t), db, bus)
+	closed := make(chan struct{})
+	remote.registerConnection(userID, &mockConn{id: "recovery-socket", ctx: ContextWithUserID(userID), closed: closed})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go remote.listenForUserDisconnects(ctx)
+	waitForSubscribers(t, bus, 1)
+
+	if err := moderation.NewService(db, publisher).SuspendUser(ctx, moderatorID, userID, "subscriber recovery"); err != nil {
+		t.Fatalf("SuspendUser: %v", err)
+	}
+	select {
+	case <-closed:
+		t.Fatal("missed Pub/Sub event unexpectedly disconnected remote socket")
+	default:
+	}
+
+	bus.closeSubscribersAndFailNextSubscribe()
+	waitForSubscriptionCount(t, bus, 2)
+	awaitClosed(t, closed)
 }
 
 func TestCheckedNotificationEmitHoldsAccountLockThroughEmit(t *testing.T) {
@@ -300,6 +421,21 @@ func waitForSubscribers(t *testing.T, bus *memoryDisconnectBus, want int) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("disconnect subscribers did not reach %d", want)
+}
+
+func waitForSubscriptionCount(t *testing.T, bus *memoryDisconnectBus, want int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		bus.mu.Lock()
+		count := bus.successfulSubs
+		bus.mu.Unlock()
+		if count >= want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("disconnect subscriber did not recover to %d successful subscriptions", want)
 }
 
 func awaitClosed(t *testing.T, closed <-chan struct{}) {
