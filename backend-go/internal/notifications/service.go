@@ -11,6 +11,7 @@ import (
 	"campus-hive/backend-go/internal/database"
 	"campus-hive/backend-go/internal/httpx"
 	"campus-hive/backend-go/internal/push"
+	"campus-hive/backend-go/internal/realtime"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -20,17 +21,8 @@ import (
 type Service struct {
 	db       *database.DB
 	now      func() time.Time
-	realtime any
+	realtime realtime.Emitter
 	pusher   Pusher
-}
-
-// Emitter is the interface for emitting realtime events.
-type CheckedEmitter interface {
-	EmitNotificationToUser(ctx context.Context, userID string, payload any) error
-}
-
-type Emitter interface {
-	EmitToUser(userID string, payload any)
 }
 
 // Pusher is the interface for delivering Web Push notifications.
@@ -52,7 +44,7 @@ func (s *Service) SetClock(now func() time.Time) {
 
 // WithRealtime sets the realtime emitter for emitting notifications.
 // Returns the service for chaining.
-func (s *Service) WithRealtime(rt Emitter) *Service {
+func (s *Service) WithRealtime(rt realtime.Emitter) *Service {
 	s.realtime = rt
 	return s
 }
@@ -160,6 +152,9 @@ func (s *Service) getByID(ctx context.Context, id string) (NotificationView, err
 
 // DeliverRealtime rehydrates a notification from durable storage before emitting it.
 func (s *Service) DeliverRealtime(ctx context.Context, notificationID, recipientID string) error {
+	if s.realtime == nil {
+		return errors.New("checked notification emitter is unavailable")
+	}
 	view, err := s.getByID(ctx, notificationID)
 	if err != nil {
 		return err
@@ -171,21 +166,18 @@ func (s *Service) DeliverRealtime(ctx context.Context, notificationID, recipient
 	if owner != recipientID {
 		return fmt.Errorf("notification delivery recipient mismatch")
 	}
-	if s.realtime != nil {
-		checked, ok := s.realtime.(CheckedEmitter)
-		if !ok {
-			return errors.New("checked notification emitter is unavailable")
-		}
-		return checked.EmitNotificationToUser(ctx, recipientID, view)
+	checked, ok := s.realtime.(realtime.CheckedNotificationEmitter)
+	if !ok {
+		return errors.New("checked notification emitter is unavailable")
 	}
-	return nil
+	return checked.EmitNotificationToUser(ctx, recipientID, view)
 }
 
 // DeliverPush sends a durable push intent. Transient provider errors are returned
 // so the outbox can retry; the notification remains available in the inbox.
 func (s *Service) DeliverPush(ctx context.Context, notificationID, recipientID string) error {
 	if s.pusher == nil {
-		return nil
+		return errors.New("notification push sender is unavailable")
 	}
 	view, err := s.getByID(ctx, notificationID)
 	if err != nil {
@@ -213,7 +205,29 @@ func (s *Service) DeliverPush(ctx context.Context, notificationID, recipientID s
 	}
 	pushCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return s.pusher.SendToUser(pushCtx, recipientID, push.Payload{Title: view.Title, Body: body, URL: targetURL, Tag: view.ID})
+	return s.withActiveRecipient(pushCtx, recipientID, func() error {
+		return s.pusher.SendToUser(pushCtx, recipientID, push.Payload{Title: view.Title, Body: body, URL: targetURL, Tag: view.ID})
+	})
+}
+
+// withActiveRecipient holds a shared lock on the account row through external
+// push dispatch. A suspension transaction therefore either commits first and
+// suppresses delivery, or waits until an already-started delivery completes.
+func (s *Service) withActiveRecipient(ctx context.Context, recipientID string, dispatch func() error) error {
+	return s.db.InTx(ctx, func(tx pgx.Tx) error {
+		var active bool
+		err := tx.QueryRow(ctx, `SELECT "isActive" FROM "User" WHERE "id"=$1 FOR SHARE`, recipientID).Scan(&active)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return realtime.ErrNotificationRecipientInactive
+		}
+		if err != nil {
+			return fmt.Errorf("check notification recipient status: %w", err)
+		}
+		if !active {
+			return realtime.ErrNotificationRecipientInactive
+		}
+		return dispatch()
+	})
 }
 
 // List returns a cursor-paginated list of notifications for viewerID.
