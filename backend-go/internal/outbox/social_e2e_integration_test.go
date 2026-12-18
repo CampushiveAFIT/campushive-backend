@@ -121,10 +121,29 @@ func TestPostCreateMentionEventFlowsThroughOutboxToNotification(t *testing.T) {
 		t.Fatalf("self mention notifications=%d; want zero", selfMentionNotifications)
 	}
 
-	// Advance past timestamp precision and the just-created delivery intents.
+	// Advance past timestamp precision and drain durable delivery intents. The
+	// processor may also claim unrelated source no-op events in the same batch,
+	// so assert the intent rows and adapter calls rather than a batch-wide count.
 	now = now.Add(time.Second)
-	if n, err := processor.ProcessBatch(ctx, 10); err != nil || n != 2 {
-		t.Fatalf("process notification intents=%d err=%v; want 2,nil", n, err)
+	for attempt := 0; attempt < 5; attempt++ {
+		var pendingIntents int
+		if err := db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM "DomainEvent" WHERE "type" IN ('notification.realtime','notification.push') AND "payload"->>'recipientId'=$1 AND "status" <> 'DONE'`, mentionedID).Scan(&pendingIntents); err != nil {
+			t.Fatal(err)
+		}
+		if pendingIntents == 0 {
+			break
+		}
+		if processed, err := processor.ProcessBatch(ctx, 10); err != nil || processed == 0 {
+			t.Fatalf("process notification intents: processed=%d err=%v", processed, err)
+		}
+		now = now.Add(time.Second)
+	}
+	var unfinishedIntents int
+	if err := db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM "DomainEvent" WHERE "type" IN ('notification.realtime','notification.push') AND "payload"->>'recipientId'=$1 AND "status" <> 'DONE'`, mentionedID).Scan(&unfinishedIntents); err != nil {
+		t.Fatal(err)
+	}
+	if unfinishedIntents != 0 {
+		t.Fatalf("unfinished notification intents=%d; want zero", unfinishedIntents)
 	}
 	if realtimeEmitter.calls != 1 || len(pusher.tags) != 1 {
 		t.Fatalf("delivery calls: realtime=%d push=%d; want one each", realtimeEmitter.calls, len(pusher.tags))
