@@ -112,6 +112,13 @@ func (p *Processor) ProcessBatch(ctx context.Context, batchSize int) (int, error
 	var batchErr error
 	for _, e := range events {
 		if err := p.processEvent(ctx, e); err != nil {
+			if errors.Is(err, realtime.ErrNotificationRecipientInactive) {
+				p.logger.Info("notification delivery permanently suppressed", "eventId", e.ID, "type", e.Type)
+				if markErr := p.markUndeliverable(ctx, e, err.Error()); markErr != nil {
+					batchErr = errors.Join(batchErr, markErr)
+				}
+				continue
+			}
 			p.logger.Error("failed to process domain event", "eventId", e.ID, "type", e.Type, "error", err)
 			if markErr := p.markFailed(ctx, e, err.Error()); markErr != nil {
 				batchErr = errors.Join(batchErr, markErr)
@@ -126,6 +133,23 @@ func (p *Processor) ProcessBatch(ctx context.Context, batchSize int) (int, error
 	}
 
 	return processed, batchErr
+}
+
+// markUndeliverable records a confirmed permanent delivery suppression without
+// consuming retry attempts. Infrastructure errors continue through markFailed.
+func (p *Processor) markUndeliverable(ctx context.Context, event DomainEventRow, reason string) error {
+	tag, err := p.db.Pool.Exec(ctx, `
+		UPDATE "DomainEvent"
+		SET "status"='FAILED', "lastError"=$2, "availableAt"=$3
+		WHERE "id"=$1 AND "status"='PROCESSING' AND "availableAt"=$4`,
+		event.ID, reason, p.now(), event.AvailableAt)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errClaimLost
+	}
+	return nil
 }
 
 // claimBatch atomically leases due events. Expired PROCESSING leases are

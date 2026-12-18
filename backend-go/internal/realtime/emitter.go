@@ -1,6 +1,14 @@
 package realtime
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+// ErrNotificationRecipientInactive means delivery is permanently suppressed
+// because the recipient is confirmed absent or inactive. Infrastructure
+// failures must remain ordinary errors so the outbox retries them.
+var ErrNotificationRecipientInactive = errors.New("notification recipient is inactive")
 
 // Emitter is the interface for emitting realtime events.
 // This allows the notifications package to depend on an interface rather than the concrete Server.

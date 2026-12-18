@@ -6,13 +6,16 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"campus-hive/backend-go/internal/database"
 	eventsvc "campus-hive/backend-go/internal/events"
+	"campus-hive/backend-go/internal/notifications"
 	"campus-hive/backend-go/internal/push"
+	"campus-hive/backend-go/internal/realtime"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -99,7 +102,7 @@ func openOutboxTestDB(t *testing.T) *database.DB {
 	}
 	for _, statement := range []string{
 		`CREATE TYPE "NotificationType" AS ENUM ('LIKE','COMMENT','FOLLOW','EVENT_CANCELLED','MENTION')`,
-		`CREATE TABLE "User" ("id" TEXT PRIMARY KEY,"displayName" TEXT,"email" TEXT,"avatarUrl" TEXT)`,
+		`CREATE TABLE "User" ("id" TEXT PRIMARY KEY,"displayName" TEXT,"email" TEXT,"avatarUrl" TEXT,"isActive" BOOLEAN NOT NULL DEFAULT true)`,
 		`CREATE TABLE "Notification" ("id" TEXT PRIMARY KEY,"recipientId" TEXT NOT NULL,"actorId" TEXT,"type" "NotificationType" NOT NULL,"title" TEXT NOT NULL,"body" TEXT,"data" JSONB,"isRead" BOOLEAN NOT NULL DEFAULT false,"readAt" TIMESTAMP(3),"createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,"dedupeKey" TEXT UNIQUE)`,
 		`CREATE TABLE "NotificationPreference" ("userId" TEXT PRIMARY KEY,"likesEnabled" BOOLEAN NOT NULL DEFAULT true,"commentsEnabled" BOOLEAN NOT NULL DEFAULT true,"followsEnabled" BOOLEAN NOT NULL DEFAULT true,"eventUpdatesEnabled" BOOLEAN NOT NULL DEFAULT true)`,
 		`CREATE TABLE "Post" ("id" TEXT PRIMARY KEY,"authorId" TEXT NOT NULL,"deletedAt" TIMESTAMP(3))`,
@@ -286,20 +289,28 @@ func TestUnsupportedDomainEventIsRetriedInsteadOfMarkedDone(t *testing.T) {
 type recordingEmitter struct {
 	mu         sync.Mutex
 	userIDs    []string
+	payloadIDs []string
 	failedOnce bool
+	permanent  error
 	calls      int
 }
 
 func (e *recordingEmitter) EmitToUser(userID string, _ any) {}
-func (e *recordingEmitter) EmitNotificationToUser(_ context.Context, userID string, _ any) error {
+func (e *recordingEmitter) EmitNotificationToUser(_ context.Context, userID string, payload any) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.calls++
+	if e.permanent != nil {
+		return e.permanent
+	}
 	if e.failedOnce {
 		e.failedOnce = false
 		return errors.New("temporary realtime failure")
 	}
 	e.userIDs = append(e.userIDs, userID)
+	if view, ok := payload.(notifications.NotificationView); ok {
+		e.payloadIDs = append(e.payloadIDs, view.ID)
+	}
 	return nil
 }
 func (e *recordingEmitter) EmitMessageCreated([]string, any) {}
@@ -309,18 +320,143 @@ func (e *recordingEmitter) EmitMessageDeleted([]string, any) {}
 type recordingPusher struct {
 	mu       sync.Mutex
 	calls    []string
+	tags     []string
 	failNext bool
 }
 
-func (p *recordingPusher) SendToUser(_ context.Context, userID string, _ push.Payload) error {
+func (p *recordingPusher) SendToUser(_ context.Context, userID string, payload push.Payload) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.calls = append(p.calls, userID)
+	p.tags = append(p.tags, payload.Tag)
 	if p.failNext {
 		p.failNext = false
 		return errors.New("temporary push failure")
 	}
 	return nil
+}
+
+func seedDelivery(t *testing.T, db *database.DB, notificationID, recipientID, eventID, eventType string, now time.Time) {
+	t.Helper()
+	if _, err := db.Pool.Exec(context.Background(), `INSERT INTO "Notification" ("id","recipientId","type","title","data","createdAt") VALUES ($1,$2,'LIKE','Test','{}'::jsonb,$3) ON CONFLICT ("id") DO NOTHING`, notificationID, recipientID, now); err != nil {
+		t.Fatal(err)
+	}
+	payload := fmt.Sprintf(`{"notificationId":%q,"recipientId":%q}`, notificationID, recipientID)
+	insertDomainEvent(t, db, eventID, eventType, nil, payload, now)
+}
+
+func TestInactiveRecipientIsPermanentlyUndeliverable(t *testing.T) {
+	db := openOutboxTestDB(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := db.Pool.Exec(context.Background(), `INSERT INTO "User" ("id","isActive") VALUES ('suspended',false)`); err != nil {
+		t.Fatal(err)
+	}
+	seedDelivery(t, db, "notification-inactive", "suspended", "push-inactive", "notification.push", now)
+	seedDelivery(t, db, "notification-inactive-rt", "suspended", "rt-inactive", "notification.realtime", now)
+	emitter := &recordingEmitter{permanent: realtime.ErrNotificationRecipientInactive}
+	pusher := &recordingPusher{}
+	p := NewProcessor(db, emitter, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), pusher)
+	p.SetClock(func() time.Time { return now })
+	if n, err := p.ProcessBatch(context.Background(), 2); err != nil || n != 0 {
+		t.Fatalf("ProcessBatch=%d,%v; want 0,nil", n, err)
+	}
+	assertDeliveryState(t, db, "push-inactive", "FAILED", 0, "recipient is inactive")
+	assertDeliveryState(t, db, "rt-inactive", "FAILED", 0, "recipient is inactive")
+	if len(pusher.calls) != 0 {
+		t.Fatalf("push dispatched to inactive recipient: %v", pusher.calls)
+	}
+}
+
+func TestSuspensionDuringRetrySuppressesLaterPush(t *testing.T) {
+	db := openOutboxTestDB(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := db.Pool.Exec(context.Background(), `INSERT INTO "User" ("id") VALUES ('recipient')`); err != nil {
+		t.Fatal(err)
+	}
+	seedDelivery(t, db, "notification-retry", "recipient", "push-retry", "notification.push", now)
+	pusher := &recordingPusher{failNext: true}
+	p := NewProcessor(db, &recordingEmitter{}, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), pusher)
+	p.SetClock(func() time.Time { return now })
+	if n, err := p.ProcessBatch(context.Background(), 1); err != nil || n != 0 {
+		t.Fatalf("first ProcessBatch=%d,%v", n, err)
+	}
+	assertDeliveryState(t, db, "push-retry", "PENDING", 1, "")
+	if _, err := db.Pool.Exec(context.Background(), `UPDATE "User" SET "isActive"=false WHERE "id"='recipient'`); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(retryDelay(1))
+	if n, err := p.ProcessBatch(context.Background(), 1); err != nil || n != 0 {
+		t.Fatalf("retry ProcessBatch=%d,%v", n, err)
+	}
+	assertDeliveryState(t, db, "push-retry", "FAILED", 1, "recipient is inactive")
+	if len(pusher.calls) != 1 {
+		t.Fatalf("push attempts=%d; want only initial transient attempt", len(pusher.calls))
+	}
+}
+
+func TestDeliveryDatabaseFailureIsRetried(t *testing.T) {
+	db := openOutboxTestDB(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := db.Pool.Exec(context.Background(), `INSERT INTO "User" ("id") VALUES ('recipient')`); err != nil {
+		t.Fatal(err)
+	}
+	seedDelivery(t, db, "notification-db", "recipient", "push-db", "notification.push", now)
+	if _, err := db.Pool.Exec(context.Background(), `ALTER TABLE "User" RENAME TO "UserUnavailable"`); err != nil {
+		t.Fatal(err)
+	}
+	p := NewProcessor(db, &recordingEmitter{}, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), &recordingPusher{})
+	p.SetClock(func() time.Time { return now })
+	if n, err := p.ProcessBatch(context.Background(), 1); err != nil || n != 0 {
+		t.Fatalf("ProcessBatch=%d,%v", n, err)
+	}
+	if _, err := db.Pool.Exec(context.Background(), `ALTER TABLE "UserUnavailable" RENAME TO "User"`); err != nil {
+		t.Fatal(err)
+	}
+	assertDeliveryState(t, db, "push-db", "PENDING", 1, "")
+}
+
+func TestDuplicateDeliveryUsesStableNotificationIdentity(t *testing.T) {
+	db := openOutboxTestDB(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := db.Pool.Exec(context.Background(), `INSERT INTO "User" ("id") VALUES ('recipient')`); err != nil {
+		t.Fatal(err)
+	}
+	seedDelivery(t, db, "notification-duplicate", "recipient", "push-duplicate", "notification.push", now)
+	seedDelivery(t, db, "notification-duplicate", "recipient", "rt-duplicate", "notification.realtime", now)
+	emitter := &recordingEmitter{}
+	pusher := &recordingPusher{}
+	p := NewProcessor(db, emitter, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), pusher)
+	delivery := DomainEventRow{Payload: []byte(`{"notificationId":"notification-duplicate","recipientId":"recipient"}`)}
+	for i := 0; i < 2; i++ {
+		if err := p.handleNotificationPush(context.Background(), delivery); err != nil {
+			t.Fatalf("push duplicate %d: %v", i, err)
+		}
+		if err := p.handleNotificationRealtime(context.Background(), delivery); err != nil {
+			t.Fatalf("realtime duplicate %d: %v", i, err)
+		}
+	}
+	if len(pusher.tags) != 2 || pusher.tags[0] != "notification-duplicate" || pusher.tags[1] != pusher.tags[0] {
+		t.Fatalf("push idempotency tags=%v", pusher.tags)
+	}
+	if len(emitter.payloadIDs) != 2 || emitter.payloadIDs[0] != "notification-duplicate" || emitter.payloadIDs[1] != emitter.payloadIDs[0] {
+		t.Fatalf("realtime notification IDs=%v", emitter.payloadIDs)
+	}
+}
+
+func assertDeliveryState(t *testing.T, db *database.DB, id, status string, attempts int, errorFragment string) {
+	t.Helper()
+	var gotStatus string
+	var gotAttempts int
+	var lastError *string
+	if err := db.Pool.QueryRow(context.Background(), `SELECT "status"::text,"attempts","lastError" FROM "DomainEvent" WHERE "id"=$1`, id).Scan(&gotStatus, &gotAttempts, &lastError); err != nil {
+		t.Fatal(err)
+	}
+	if gotStatus != status || gotAttempts != attempts {
+		t.Fatalf("event %s state=%s attempts=%d; want %s attempts=%d", id, gotStatus, gotAttempts, status, attempts)
+	}
+	if errorFragment != "" && (lastError == nil || !strings.Contains(*lastError, errorFragment)) {
+		t.Fatalf("event %s lastError=%v; want fragment %q", id, lastError, errorFragment)
+	}
 }
 
 func TestNotificationDomainEventsAndPushRecoveryEndToEnd(t *testing.T) {
