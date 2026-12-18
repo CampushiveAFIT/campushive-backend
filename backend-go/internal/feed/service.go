@@ -24,6 +24,7 @@ type rawPost struct {
 	AuthorAvatar *string
 	UniversityID string
 	CommunityID  *string
+	EventID      *string
 	Content      string
 	Visibility   string
 	LikeCount    int
@@ -213,6 +214,24 @@ func (s *Service) ExploreFeed(ctx context.Context, viewerID string, limit int, c
 	return s.assemble(ctx, vctx, allPosts, allEvents, limit, cursorRaw)
 }
 
+// TrendingFeed returns public posts ranked by engagement (ScorePost only).
+// It intentionally excludes events and non-public posts.
+func (s *Service) TrendingFeed(ctx context.Context, viewerID string, limit int, cursorRaw *string) (FeedPage, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+	vctx, err := posts.LoadViewerContext(ctx, s.db, viewerID)
+	if err != nil {
+		return FeedPage{}, fmt.Errorf("load viewer context: %w", err)
+	}
+	allPosts, err := s.fetchPublicPosts(ctx, 100)
+	if err != nil {
+		return FeedPage{}, err
+	}
+	// Reuse assemble with no events: posts only, ScorePost ranking.
+	return s.assemble(ctx, vctx, allPosts, nil, limit, cursorRaw)
+}
+
 func (s *Service) assemble(
 	ctx context.Context,
 	vctx posts.ViewerContext,
@@ -327,19 +346,31 @@ func (s *Service) assemble(
 	}
 
 	likedSet := make(map[string]bool)
-	if len(postIDs) > 0 {
-		rows, err := s.db.Pool.Query(ctx, `
+	bookmarkedSet := make(map[string]bool)
+	if len(postIDs) > 0 && vctx.UserID != "" {
+		if rows, err := s.db.Pool.Query(ctx, `
 			SELECT "postId" FROM "Like" WHERE "userId" = $1 AND "postId" = ANY($2)`,
 			vctx.UserID, postIDs,
-		)
-		if err == nil {
-			defer rows.Close()
+		); err == nil {
 			for rows.Next() {
 				var pID string
 				if err := rows.Scan(&pID); err == nil {
 					likedSet[pID] = true
 				}
 			}
+			rows.Close()
+		}
+		if rows, err := s.db.Pool.Query(ctx, `
+			SELECT "postId" FROM "Bookmark" WHERE "userId" = $1 AND "postId" = ANY($2)`,
+			vctx.UserID, postIDs,
+		); err == nil {
+			for rows.Next() {
+				var pID string
+				if err := rows.Scan(&pID); err == nil {
+					bookmarkedSet[pID] = true
+				}
+			}
+			rows.Close()
 		}
 	}
 
@@ -348,22 +379,29 @@ func (s *Service) assemble(
 		if ps.isPost {
 			p := ps.postRow
 			pv := posts.PostView{
-				ID: p.ID,
+				ID:       p.ID,
+				AuthorID: p.AuthorID,
 				Author: posts.PostAuthor{
 					ID:          p.AuthorID,
 					DisplayName: p.AuthorName,
 					AvatarURL:   p.AuthorAvatar,
 				},
-				UniversityID: p.UniversityID,
-				CommunityID:  p.CommunityID,
-				Content:      p.Content,
-				Visibility:   p.Visibility,
-				LikeCount:    p.LikeCount,
-				CommentCount: p.CommentCount,
-				LikedByMe:    likedSet[p.ID],
-				Event:        nil,
-				CreatedAt:    p.CreatedAt,
-				UpdatedAt:    p.UpdatedAt,
+				UniversityID:   p.UniversityID,
+				CommunityID:    p.CommunityID,
+				EventID:        p.EventID,
+				Content:        p.Content,
+				Visibility:     p.Visibility,
+				LikeCount:      p.LikeCount,
+				CommentCount:   p.CommentCount,
+				LikedByMe:      likedSet[p.ID],
+				BookmarkedByMe: bookmarkedSet[p.ID],
+				Hashtags:       []string{},
+				Mentions:       []posts.MentionView{},
+				Media:          []posts.MediaAttachmentView{},
+				Event:          nil,
+				DeletedAt:      p.DeletedAt,
+				CreatedAt:      p.CreatedAt,
+				UpdatedAt:      p.UpdatedAt,
 			}
 			items = append(items, FeedItem{
 				Type:      FeedItemPost,
@@ -409,6 +447,29 @@ func (s *Service) assemble(
 				Score:     ps.score,
 				Event:     &ev,
 			})
+		}
+	}
+
+	// Batch-load hashtags/mentions for post items.
+	var postPtrs []*posts.PostView
+	for i := range items {
+		if items[i].Post != nil {
+			postPtrs = append(postPtrs, items[i].Post)
+		}
+	}
+	if len(postPtrs) > 0 {
+		views := make([]posts.PostView, len(postPtrs))
+		for i, p := range postPtrs {
+			views[i] = *p
+		}
+		if err := posts.DecorateTags(ctx, s.db, views); err != nil {
+			return FeedPage{}, err
+		}
+		if err := posts.DecorateMedia(ctx, s.db, views); err != nil {
+			return FeedPage{}, err
+		}
+		for i, p := range postPtrs {
+			*p = views[i]
 		}
 	}
 
@@ -496,7 +557,7 @@ func (s *Service) fetchPostsByAuthors(ctx context.Context, authorIDs []string) (
 	}
 	return s.scanPosts(ctx, `
 		SELECT p."id", p."authorId", u."displayName", u."avatarUrl", p."universityId", p."communityId",
-		       p."content", p."visibility", p."likeCount", p."commentCount", p."deletedAt", p."createdAt", p."updatedAt"
+		       p."eventId", p."content", p."visibility", p."likeCount", p."commentCount", p."deletedAt", p."createdAt", p."updatedAt"
 		FROM "Post" p
 		JOIN "User" u ON u."id" = p."authorId"
 		WHERE p."authorId" = ANY($1) AND p."deletedAt" IS NULL
@@ -510,7 +571,7 @@ func (s *Service) fetchPostsForUniversities(ctx context.Context, uniIDs []string
 	}
 	return s.scanPosts(ctx, `
 		SELECT p."id", p."authorId", u."displayName", u."avatarUrl", p."universityId", p."communityId",
-		       p."content", p."visibility", p."likeCount", p."commentCount", p."deletedAt", p."createdAt", p."updatedAt"
+		       p."eventId", p."content", p."visibility", p."likeCount", p."commentCount", p."deletedAt", p."createdAt", p."updatedAt"
 		FROM "Post" p
 		JOIN "User" u ON u."id" = p."authorId"
 		WHERE p."universityId" = ANY($1) AND p."deletedAt" IS NULL
@@ -524,7 +585,7 @@ func (s *Service) fetchPostsForCommunities(ctx context.Context, commIDs []string
 	}
 	return s.scanPosts(ctx, `
 		SELECT p."id", p."authorId", u."displayName", u."avatarUrl", p."universityId", p."communityId",
-		       p."content", p."visibility", p."likeCount", p."commentCount", p."deletedAt", p."createdAt", p."updatedAt"
+		       p."eventId", p."content", p."visibility", p."likeCount", p."commentCount", p."deletedAt", p."createdAt", p."updatedAt"
 		FROM "Post" p
 		JOIN "User" u ON u."id" = p."authorId"
 		WHERE p."communityId" = ANY($1) AND p."deletedAt" IS NULL
@@ -535,7 +596,7 @@ func (s *Service) fetchPostsForCommunities(ctx context.Context, commIDs []string
 func (s *Service) fetchPublicPosts(ctx context.Context, limit int) ([]rawPost, error) {
 	return s.scanPosts(ctx, `
 		SELECT p."id", p."authorId", u."displayName", u."avatarUrl", p."universityId", p."communityId",
-		       p."content", p."visibility", p."likeCount", p."commentCount", p."deletedAt", p."createdAt", p."updatedAt"
+		       p."eventId", p."content", p."visibility", p."likeCount", p."commentCount", p."deletedAt", p."createdAt", p."updatedAt"
 		FROM "Post" p
 		JOIN "User" u ON u."id" = p."authorId"
 		WHERE p."visibility" = 'PUBLIC' AND p."deletedAt" IS NULL
@@ -555,7 +616,7 @@ func (s *Service) scanPosts(ctx context.Context, sql string, args ...any) ([]raw
 		var p rawPost
 		if err := rows.Scan(
 			&p.ID, &p.AuthorID, &p.AuthorName, &p.AuthorAvatar, &p.UniversityID, &p.CommunityID,
-			&p.Content, &p.Visibility, &p.LikeCount, &p.CommentCount, &p.DeletedAt, &p.CreatedAt, &p.UpdatedAt,
+			&p.EventID, &p.Content, &p.Visibility, &p.LikeCount, &p.CommentCount, &p.DeletedAt, &p.CreatedAt, &p.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan post: %w", err)
 		}

@@ -52,20 +52,13 @@ type SearchEvent struct {
 	Visibility string    `json:"visibility"`
 }
 
-// SearchPost represents a post search hit.
-type SearchPost struct {
-	ID        string    `json:"id"`
-	Content   string    `json:"content"`
-	CreatedAt time.Time `json:"createdAt"`
-}
-
 // SearchResults holds the unified search response.
 type SearchResults struct {
 	Users        []SearchUser       `json:"users"`
 	Universities []SearchUniversity `json:"universities"`
 	Communities  []SearchCommunity  `json:"communities"`
 	Events       []SearchEvent      `json:"events"`
-	Posts        []SearchPost       `json:"posts"`
+	Posts        []posts.PostView   `json:"posts"`
 }
 
 // Handler handles search requests.
@@ -141,7 +134,7 @@ func (h *Handler) execute(ctx context.Context, viewerID, q, searchType string, l
 		Universities: []SearchUniversity{},
 		Communities:  []SearchCommunity{},
 		Events:       []SearchEvent{},
-		Posts:        []SearchPost{},
+		Posts:        []posts.PostView{},
 	}
 
 	want := func(t string) bool {
@@ -310,42 +303,11 @@ func (h *Handler) execute(ctx context.Context, viewerID, q, searchType string, l
 	}
 
 	if want("posts") {
-		rows, err := h.db.Pool.Query(ctx, `
-			SELECT "id", "authorId", "universityId", "communityId", "content", "visibility", "deletedAt", "createdAt"
-			FROM "Post"
-			WHERE "deletedAt" IS NULL AND "content" ILIKE '%' || $1 || '%'
-			ORDER BY "createdAt" DESC, "id" DESC
-			LIMIT $2`, q, limit,
-		)
+		found, err := posts.SearchVisiblePosts(ctx, h.db, vctx, q, limit)
 		if err != nil {
-			return SearchResults{}, fmt.Errorf("search posts: %w", err)
+			return SearchResults{}, err
 		}
-		defer rows.Close()
-
-		for rows.Next() {
-			var id, authorID, universityID string
-			var communityID *string
-			var content, visibility string
-			var deletedAt *time.Time
-			var createdAt time.Time
-			if err := rows.Scan(&id, &authorID, &universityID, &communityID, &content, &visibility, &deletedAt, &createdAt); err != nil {
-				return SearchResults{}, fmt.Errorf("scan post: %w", err)
-			}
-
-			if posts.CanViewPost(vctx, posts.PostAccess{
-				AuthorID:     authorID,
-				UniversityID: universityID,
-				CommunityID:  communityID,
-				Visibility:   visibility,
-				DeletedAt:    deletedAt,
-			}) {
-				results.Posts = append(results.Posts, SearchPost{
-					ID:        id,
-					Content:   content,
-					CreatedAt: createdAt,
-				})
-			}
-		}
+		results.Posts = found
 	}
 
 	return results, nil

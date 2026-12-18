@@ -14,6 +14,7 @@ import (
 
 	"campus-hive/backend-go/internal/database"
 	"campus-hive/backend-go/internal/httpserver"
+	"campus-hive/backend-go/internal/posts"
 	"campus-hive/backend-go/internal/ratelimit"
 	"campus-hive/backend-go/internal/routes"
 	"campus-hive/backend-go/internal/testutil"
@@ -253,6 +254,13 @@ func TestCreatePost_DefaultsVisibilityAndTrimsContent(t *testing.T) {
 	}
 	if data["event"] != nil {
 		t.Errorf("event = %v, want nil", data["event"])
+	}
+	var eventType, aggregateID string
+	if err := h.db.Pool.QueryRow(context.Background(), `SELECT "type","aggregateId" FROM "DomainEvent" WHERE "type"='post.created' AND "aggregateId"=$1`, data["id"]).Scan(&eventType, &aggregateID); err != nil {
+		t.Fatalf("post.created outbox event: %v", err)
+	}
+	if aggregateID != data["id"] {
+		t.Errorf("post.created aggregateId = %s, want %v", aggregateID, data["id"])
 	}
 }
 
@@ -569,6 +577,1146 @@ func TestLike_IdempotentAndConcurrent(t *testing.T) {
 	status, body = h.request(http.MethodDelete, "/posts/"+postID+"/like", "", authorToken)
 	if status != http.StatusOK {
 		t.Fatalf("unlike-when-not-liked = %d: %s", status, body)
+	}
+}
+
+// ─── Bookmarks ───────────────────────────────────────────────────────────────
+
+func TestBookmark_IdempotentUnbookmarkAndList(t *testing.T) {
+	h, authorToken, _ := setupMember(t, "bmauthor")
+	bookmarkerToken := h.accessToken("bmviewer-" + uuid.NewString() + "@example.com")
+
+	status, body := h.createPost(authorToken, `{"content":"bookmark me","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	postID := h.postData(t, body)["id"].(string)
+
+	// Bookmark twice — both succeed, single row.
+	for i := 0; i < 2; i++ {
+		st, respBody := h.request(http.MethodPost, "/posts/"+postID+"/bookmark", "", bookmarkerToken)
+		if st != http.StatusOK {
+			t.Fatalf("bookmark #%d = %d: %s", i+1, st, respBody)
+		}
+		var res map[string]any
+		if err := json.Unmarshal([]byte(respBody), &res); err != nil {
+			t.Fatalf("decode bookmark response: %v", err)
+		}
+		data, _ := res["data"].(map[string]any)
+		if data["bookmarked"] != true {
+			t.Errorf("bookmarked = %v, want true", data["bookmarked"])
+		}
+	}
+
+	var bmCount int
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM "Bookmark" WHERE "userId" = $1 AND "postId" = $2`,
+		h.getUserID(getEmailFromToken(t, h, bookmarkerToken)), postID).Scan(&bmCount); err != nil {
+		t.Fatalf("count bookmarks: %v", err)
+	}
+	if bmCount != 1 {
+		t.Errorf("bookmark rows = %d, want 1 after double bookmark", bmCount)
+	}
+
+	// Detail reflects bookmarkedByMe for the bookmarker only.
+	status, body = h.request(http.MethodGet, "/posts/"+postID, "", bookmarkerToken)
+	if status != http.StatusOK {
+		t.Fatalf("detail = %d: %s", status, body)
+	}
+	if got := h.postData(t, body)["bookmarkedByMe"]; got != true {
+		t.Errorf("bookmarkedByMe = %v, want true", got)
+	}
+	status, body = h.request(http.MethodGet, "/posts/"+postID, "", authorToken)
+	if status != http.StatusOK {
+		t.Fatalf("author detail = %d: %s", status, body)
+	}
+	if got := h.postData(t, body)["bookmarkedByMe"]; got != false {
+		t.Errorf("author bookmarkedByMe = %v, want false", got)
+	}
+
+	// List bookmarks — one item, full PostView shape, ordered by bookmark time.
+	status, body = h.request(http.MethodGet, "/users/me/bookmarks", "", bookmarkerToken)
+	if status != http.StatusOK {
+		t.Fatalf("bookmarks list = %d: %s", status, body)
+	}
+	items := h.postListItems(t, body)
+	if len(items) != 1 {
+		t.Fatalf("bookmark items = %d, want 1", len(items))
+	}
+	item := items[0]
+	for _, key := range []string{"id", "authorId", "author", "content", "likedByMe", "bookmarkedByMe", "createdAt"} {
+		if _, ok := item[key]; !ok {
+			t.Errorf("bookmark item missing key %q", key)
+		}
+	}
+	if item["id"] != postID {
+		t.Errorf("bookmark item id = %v, want %s", item["id"], postID)
+	}
+	if item["bookmarkedByMe"] != true {
+		t.Errorf("list bookmarkedByMe = %v, want true", item["bookmarkedByMe"])
+	}
+
+	// Unbookmark is idempotent (second delete also succeeds).
+	status, body = h.request(http.MethodDelete, "/posts/"+postID+"/bookmark", "", bookmarkerToken)
+	if status != http.StatusOK {
+		t.Fatalf("unbookmark = %d: %s", status, body)
+	}
+	status, body = h.request(http.MethodDelete, "/posts/"+postID+"/bookmark", "", bookmarkerToken)
+	if status != http.StatusOK {
+		t.Fatalf("unbookmark again = %d: %s", status, body)
+	}
+
+	// List is now empty.
+	status, body = h.request(http.MethodGet, "/users/me/bookmarks", "", bookmarkerToken)
+	if status != http.StatusOK {
+		t.Fatalf("bookmarks list after unbookmark = %d: %s", status, body)
+	}
+	if items := h.postListItems(t, body); len(items) != 0 {
+		t.Errorf("bookmark items after unbookmark = %d, want 0", len(items))
+	}
+}
+
+func TestBookmark_SecretPostForbiddenToNonAuthor(t *testing.T) {
+	h, authorToken, _ := setupMember(t, "bmscope")
+	otherToken := h.accessToken("bmother-" + uuid.NewString() + "@example.com")
+
+	// FOLLOWERS-only post by author; other user does not follow.
+	status, body := h.createPost(authorToken, `{"content":"secret","visibility":"FOLLOWERS"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	postID := h.postData(t, body)["id"].(string)
+
+	// Invisible posts are indistinguishable from missing ones (404).
+	if st, resp := h.request(http.MethodPost, "/posts/"+postID+"/bookmark", "", otherToken); st != http.StatusNotFound {
+		t.Errorf("bookmark invisible post = %d, want 404: %s", st, resp)
+	}
+
+	// Missing post → 404.
+	missing := uuid.NewString()
+	if st, _ := h.request(http.MethodPost, "/posts/"+missing+"/bookmark", "", otherToken); st != http.StatusNotFound {
+		t.Errorf("bookmark missing post = %d, want 404", st)
+	}
+}
+
+func TestListBookmarks_CursorPaginatesAndSkipsSoftDeleted(t *testing.T) {
+	h, authorToken, _ := setupMember(t, "bmpage")
+	bookmarkerToken := h.accessToken("bmpageviewer-" + uuid.NewString() + "@example.com")
+
+	var postIDs []string
+	for i := 0; i < 3; i++ {
+		status, body := h.createPost(authorToken, fmt.Sprintf(`{"content":"bm page %d","visibility":"PUBLIC"}`, i))
+		if status != http.StatusCreated {
+			t.Fatalf("create #%d = %d: %s", i, status, body)
+		}
+		postIDs = append(postIDs, h.postData(t, body)["id"].(string))
+		if st, resp := h.request(http.MethodPost, "/posts/"+postIDs[i]+"/bookmark", "", bookmarkerToken); st != http.StatusOK {
+			t.Fatalf("bookmark #%d = %d: %s", i, st, resp)
+		}
+	}
+
+	// Soft-delete the middle bookmarked post; it must disappear from the list.
+	if st, resp := h.request(http.MethodDelete, "/posts/"+postIDs[1], "", authorToken); st != http.StatusOK {
+		t.Fatalf("delete middle post = %d: %s", st, resp)
+	}
+
+	// Page size 1 → first page has 1 item + nextCursor.
+	status, body := h.request(http.MethodGet, "/users/me/bookmarks?limit=1", "", bookmarkerToken)
+	if status != http.StatusOK {
+		t.Fatalf("page1 = %d: %s", status, body)
+	}
+	var page1 struct {
+		Data struct {
+			Items      []map[string]any `json:"items"`
+			NextCursor *string          `json:"nextCursor"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body), &page1); err != nil {
+		t.Fatalf("decode page1: %v", err)
+	}
+	if len(page1.Data.Items) != 1 {
+		t.Fatalf("page1 items = %d, want 1", len(page1.Data.Items))
+	}
+	if page1.Data.NextCursor == nil {
+		t.Fatal("page1 nextCursor = nil, want non-nil")
+	}
+
+	// Follow the cursor — remaining non-deleted bookmark (only 2 survive delete).
+	status, body = h.request(http.MethodGet, "/users/me/bookmarks?limit=1&cursor="+*page1.Data.NextCursor, "", bookmarkerToken)
+	if status != http.StatusOK {
+		t.Fatalf("page2 = %d: %s", status, body)
+	}
+	var page2 struct {
+		Data struct {
+			Items      []map[string]any `json:"items"`
+			NextCursor *string          `json:"nextCursor"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body), &page2); err != nil {
+		t.Fatalf("decode page2: %v", err)
+	}
+	if len(page2.Data.Items) != 1 {
+		t.Fatalf("page2 items = %d, want 1", len(page2.Data.Items))
+	}
+	if got := page2.Data.Items[0]["id"]; got == postIDs[1] {
+		t.Errorf("page2 returned soft-deleted post %v", got)
+	}
+	// Deleted post must not appear anywhere; total visible bookmarks = 2.
+	if page2.Data.NextCursor == nil {
+		// After 2 items with limit 1, a third page may be empty with no cursor
+		// or one more page — soft-deleted was skipped so only 2 exist.
+		// Page1 + page2 = both survivors; nextCursor may still be set if
+		// implementation always looks ahead — accept either after verifying count.
+	}
+}
+
+// ─── Bookmark privacy verification ───────────────────────────────────────────
+
+func TestBookmark_ListExcludesVisibilityTightenedPosts(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "bmvis")
+	viewerToken := h.accessToken("bmvis-viewer-" + uuid.NewString() + "@example.com")
+	if s, b := h.request(http.MethodPost, "/users/me/university",
+		fmt.Sprintf(`{"universityId":%q}`, uniID), viewerToken); s != http.StatusOK {
+		t.Fatalf("viewer join = %d: %s", s, b)
+	}
+
+	status, resp := h.createPost(authorToken, `{"content":"bm vis public","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	postID := h.postData(t, resp)["id"].(string)
+	if s, b := h.request(http.MethodPost, "/posts/"+postID+"/bookmark", "", viewerToken); s != http.StatusOK {
+		t.Fatalf("bookmark = %d: %s", s, b)
+	}
+
+	status, body := h.request(http.MethodGet, "/users/me/bookmarks", "", viewerToken)
+	if status != http.StatusOK {
+		t.Fatalf("list = %d: %s", status, body)
+	}
+	if n := len(h.postListItems(t, body)); n != 1 {
+		t.Fatalf("items while public = %d, want 1", n)
+	}
+
+	if s, b := h.request(http.MethodPatch, "/posts/"+postID,
+		`{"visibility":"FOLLOWERS"}`, authorToken); s != http.StatusOK {
+		t.Fatalf("tighten = %d: %s", s, b)
+	}
+
+	status, body = h.request(http.MethodGet, "/users/me/bookmarks", "", viewerToken)
+	if status != http.StatusOK {
+		t.Fatalf("list after tighten = %d: %s", status, body)
+	}
+	if n := len(h.postListItems(t, body)); n != 0 {
+		t.Errorf("items after tighten = %d, want 0 (privacy leak): %s", n, body)
+	}
+
+	if s, b := h.request(http.MethodPost, "/posts/"+postID+"/bookmark", "", viewerToken); s != http.StatusNotFound {
+		t.Errorf("re-bookmark invisible = %d, want 404: %s", s, b)
+	}
+
+	if s, b := h.request(http.MethodDelete, "/posts/"+postID+"/bookmark", "", viewerToken); s != http.StatusOK {
+		t.Errorf("unbookmark invisible = %d, want 200: %s", s, b)
+	}
+}
+
+func TestBookmark_UnbookmarkSoftDeletedSucceeds(t *testing.T) {
+	h, token, _ := setupMember(t, "bmsoftdel")
+	status, resp := h.createPost(token, `{"content":"bm soft del","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	postID := h.postData(t, resp)["id"].(string)
+	if s, b := h.request(http.MethodPost, "/posts/"+postID+"/bookmark", "", token); s != http.StatusOK {
+		t.Fatalf("bookmark = %d: %s", s, b)
+	}
+	if s, b := h.request(http.MethodDelete, "/posts/"+postID, "", token); s != http.StatusOK && s != http.StatusNoContent {
+		t.Fatalf("delete post = %d: %s", s, b)
+	}
+	status, body := h.request(http.MethodGet, "/users/me/bookmarks", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("list = %d: %s", status, body)
+	}
+	if n := len(h.postListItems(t, body)); n != 0 {
+		t.Errorf("soft-deleted in bookmarks = %d, want 0", n)
+	}
+	if s, b := h.request(http.MethodDelete, "/posts/"+postID+"/bookmark", "", token); s != http.StatusOK {
+		t.Errorf("unbookmark soft-deleted = %d, want 200: %s", s, b)
+	}
+}
+
+// ─── Mention edge cases ───────────────────────────────────────────────────────
+
+func TestMentions_DeactivatedAccountNotResolved(t *testing.T) {
+	h, token, uniID := setupMember(t, "mentdeact")
+	otherEmail := "mentdeact-other-" + uuid.NewString() + "@example.com"
+	otherToken := h.accessToken(otherEmail)
+	if s, b := h.request(http.MethodPost, "/users/me/university",
+		fmt.Sprintf(`{"universityId":%q}`, uniID), otherToken); s != http.StatusOK {
+		t.Fatalf("join = %d: %s", s, b)
+	}
+	otherID := h.getUserID(otherEmail)
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "displayName" = 'Deactivate Me' WHERE "id" = $1`, otherID); err != nil {
+		t.Fatalf("set displayName: %v", err)
+	}
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "isActive" = false WHERE "id" = $1`, otherID); err != nil {
+		t.Fatalf("deactivate: %v", err)
+	}
+
+	status, resp := h.createPost(token, `{"content":"ping @DeactivateMe","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	ms := h.postData(t, resp)["mentions"].([]any)
+	if len(ms) != 0 {
+		t.Errorf("mentions = %v, want none for deactivated account", ms)
+	}
+	var events int
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM "DomainEvent" WHERE "type"='user.mentioned' AND "aggregateId"=$1`,
+		h.postData(t, resp)["id"]).Scan(&events); err != nil {
+		t.Fatalf("count events: %v", err)
+	}
+	if events != 0 {
+		t.Errorf("user.mentioned events = %d, want 0", events)
+	}
+}
+
+func TestMentions_DuplicateTokensCollapseToOne(t *testing.T) {
+	h, token, _ := setupMember(t, "mentdup")
+	email := "mentdup-target-" + uuid.NewString() + "@example.com"
+	tok := h.accessToken(email)
+	var uniID string
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT "universityId" FROM "UniversityMembership" WHERE "userId" = $1 LIMIT 1`,
+		h.getUserID(getEmailFromToken(t, h, token))).Scan(&uniID); err != nil {
+		t.Fatalf("uni: %v", err)
+	}
+	if s, b := h.request(http.MethodPost, "/users/me/university",
+		fmt.Sprintf(`{"universityId":%q}`, uniID), tok); s != http.StatusOK {
+		t.Fatalf("join = %d: %s", s, b)
+	}
+	targetID := h.getUserID(email)
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "displayName" = 'Dup Target' WHERE "id" = $1`, targetID); err != nil {
+		t.Fatalf("set name: %v", err)
+	}
+
+	status, resp := h.createPost(token,
+		`{"content":"@DupTarget @duptarget @DupTarget hi @DupTarget","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	ms := h.postData(t, resp)["mentions"].([]any)
+	if len(ms) != 1 {
+		t.Fatalf("mentions = %v, want exactly 1", ms)
+	}
+	if ms[0].(map[string]any)["userId"] != targetID {
+		t.Errorf("mention userId = %v, want %s", ms[0].(map[string]any)["userId"], targetID)
+	}
+	var events int
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM "DomainEvent" WHERE "type"='user.mentioned' AND "aggregateId"=$1 AND "payload"->>'userId'=$2`,
+		h.postData(t, resp)["id"], targetID).Scan(&events); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if events != 1 {
+		t.Errorf("user.mentioned events = %d, want 1", events)
+	}
+}
+
+func TestMentions_MalformedAndUnknownTokensSkipped(t *testing.T) {
+	h, token, _ := setupMember(t, "mentmal")
+	cases := []struct {
+		name         string
+		content      string
+		wantMentions int
+	}{
+		{"bare at", "hello @ world", 0},
+		{"double at", "hi @@nobody", 0},
+		{"unknown", "@definitely_nobody_404", 0},
+		{"email like", "contact me@example.com now", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, resp := h.createPost(token,
+				fmt.Sprintf(`{"content":%q,"visibility":"PUBLIC"}`, tc.content))
+			if status != http.StatusCreated {
+				t.Fatalf("create = %d: %s", status, resp)
+			}
+			ms := h.postData(t, resp)["mentions"].([]any)
+			if len(ms) != tc.wantMentions {
+				t.Errorf("mentions = %v, want %d", ms, tc.wantMentions)
+			}
+		})
+	}
+}
+
+// ─── Username-first mention resolution ───────────────────────────────────────
+//
+// Schema-contract fixture: mirrors Kilo's coordinated Identity interface
+// (User.username TEXT NULL + case-insensitive unique index). Applied only in
+// these tests via IF NOT EXISTS, so it is a no-op once Kilo's migration
+// 20261217020000 is integrated into main. The resolver probes for the column
+// at runtime and degrades to display-name matching when it is absent.
+
+func ensureUsernameContract(t *testing.T, h *harness) {
+	t.Helper()
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "username" TEXT`); err != nil {
+		t.Fatalf("add User.username (Kilo contract): %v", err)
+	}
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`CREATE UNIQUE INDEX IF NOT EXISTS "User_username_key"
+		 ON "User"(lower("username")) WHERE "username" IS NOT NULL`); err != nil {
+		t.Fatalf("add User_username_key (Kilo contract): %v", err)
+	}
+}
+
+func setUsername(t *testing.T, h *harness, userID, username string) {
+	t.Helper()
+	if username == "" {
+		if _, err := h.db.Pool.Exec(context.Background(),
+			`UPDATE "User" SET "username" = NULL WHERE "id" = $1`, userID); err != nil {
+			t.Fatalf("clear username: %v", err)
+		}
+		return
+	}
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "username" = $2 WHERE "id" = $1`, userID, username); err != nil {
+		t.Fatalf("set username %q: %v", username, err)
+	}
+}
+
+// joinSecondMember registers a second user, joins them to uniID, and returns
+// (token, userID). The caller may further customize displayName/username.
+func joinSecondMember(t *testing.T, h *harness, prefix, uniID string) (token, userID string) {
+	t.Helper()
+	email := prefix + "-" + uuid.NewString() + "@example.com"
+	token = h.accessToken(email)
+	if s, b := h.request(http.MethodPost, "/users/me/university",
+		fmt.Sprintf(`{"universityId":%q}`, uniID), token); s != http.StatusOK {
+		t.Fatalf("join university = %d: %s", s, b)
+	}
+	return token, h.getUserID(email)
+}
+
+func TestMentions_UsernamePrecedenceOverDisplayName(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "untprec")
+	ensureUsernameContract(t, h)
+
+	// userA owns the username; userB's displayName collides with that token.
+	_, userA := joinSecondMember(t, h, "untprec-a", uniID)
+	_, userB := joinSecondMember(t, h, "untprec-b", uniID)
+	setUsername(t, h, userA, "target_user")
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "displayName" = 'target_user', "username" = NULL WHERE "id" = $1`, userB); err != nil {
+		t.Fatalf("set userB displayName: %v", err)
+	}
+
+	status, resp := h.createPost(authorToken, `{"content":"hi @target_user!","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	ms := h.postData(t, resp)["mentions"].([]any)
+	if len(ms) != 1 {
+		t.Fatalf("mentions = %v, want exactly 1", ms)
+	}
+	m0 := ms[0].(map[string]any)
+	if m0["userId"] != userA {
+		t.Errorf("mention userId = %v, want username owner %s (displayName fallback must lose)", m0["userId"], userA)
+	}
+
+	// Event carries the stable UUID of the username owner.
+	var events int
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM "DomainEvent" WHERE "type"='user.mentioned'
+		 AND "aggregateId"=$1 AND "payload"->>'userId'=$2`,
+		h.postData(t, resp)["id"], userA).Scan(&events); err != nil {
+		t.Fatalf("count events: %v", err)
+	}
+	if events != 1 {
+		t.Errorf("user.mentioned events for %s = %d, want 1", userA, events)
+	}
+}
+
+func TestMentions_UsernameCaseInsensitive(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "untcase")
+	ensureUsernameContract(t, h)
+
+	_, target := joinSecondMember(t, h, "untcase-t", uniID)
+	// Store mixed case (defensive LOWER() on our side; Kilo stores lowercase).
+	setUsername(t, h, target, "Mixed_Case_Handle")
+
+	for _, content := range []string{
+		`{"content":"yo @mixed_case_handle","visibility":"PUBLIC"}`,
+		`{"content":"yo @MIXED_CASE_HANDLE","visibility":"PUBLIC"}`,
+		`{"content":"yo @Mixed_Case_Handle","visibility":"PUBLIC"}`,
+	} {
+		status, resp := h.createPost(authorToken, content)
+		if status != http.StatusCreated {
+			t.Fatalf("create %s = %d: %s", content, status, resp)
+		}
+		ms := h.postData(t, resp)["mentions"].([]any)
+		if len(ms) != 1 || ms[0].(map[string]any)["userId"] != target {
+			t.Errorf("%s → mentions = %v, want single %s", content, ms, target)
+		}
+	}
+}
+
+func TestMentions_UsernameDashToken(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "untdash")
+	ensureUsernameContract(t, h)
+
+	_, target := joinSecondMember(t, h, "untdash-t", uniID)
+	setUsername(t, h, target, "ada-lovelace")
+
+	status, resp := h.createPost(authorToken, `{"content":"cc @ada-lovelace","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	ms := h.postData(t, resp)["mentions"].([]any)
+	if len(ms) != 1 || ms[0].(map[string]any)["userId"] != target {
+		t.Errorf("mentions = %v, want single dash-username %s", ms, target)
+	}
+}
+
+func TestMentions_UsernameDisplayFallbackWhenNoHandle(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "untfb")
+	ensureUsernameContract(t, h)
+
+	// Column exists but the user has no username → display-name fallback.
+	_, target := joinSecondMember(t, h, "untfb-t", uniID)
+	setUsername(t, h, target, "")
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "displayName" = 'Fallback Name' WHERE "id" = $1`, target); err != nil {
+		t.Fatalf("set displayName: %v", err)
+	}
+
+	status, resp := h.createPost(authorToken, `{"content":"hey @fallbackname","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	ms := h.postData(t, resp)["mentions"].([]any)
+	if len(ms) != 1 || ms[0].(map[string]any)["userId"] != target {
+		t.Errorf("mentions = %v, want single fallback %s", ms, target)
+	}
+}
+
+func TestMentions_UsernameInactiveSkipped(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "untinact")
+	ensureUsernameContract(t, h)
+
+	_, ghost := joinSecondMember(t, h, "untinact-g", uniID)
+	setUsername(t, h, ghost, "ghost_handle")
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "isActive" = false WHERE "id" = $1`, ghost); err != nil {
+		t.Fatalf("deactivate: %v", err)
+	}
+
+	status, resp := h.createPost(authorToken, `{"content":"ping @ghost_handle","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	if ms := h.postData(t, resp)["mentions"].([]any); len(ms) != 0 {
+		t.Errorf("mentions = %v, want none for inactive username owner", ms)
+	}
+	var events int
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM "DomainEvent" WHERE "type"='user.mentioned' AND "aggregateId"=$1`,
+		h.postData(t, resp)["id"]).Scan(&events); err != nil {
+		t.Fatalf("count events: %v", err)
+	}
+	if events != 0 {
+		t.Errorf("user.mentioned events = %d, want 0", events)
+	}
+}
+
+func TestMentions_UsernameAmbiguousDisplayNameSkipped(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "untamb")
+	ensureUsernameContract(t, h)
+
+	// Two users share a displayName; neither owns the token as a username.
+	_, u1 := joinSecondMember(t, h, "untamb-1", uniID)
+	_, u2 := joinSecondMember(t, h, "untamb-2", uniID)
+	setUsername(t, h, u1, "handle_one")
+	setUsername(t, h, u2, "handle_two")
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "displayName" = 'Same Name' WHERE "id" IN ($1, $2)`, u1, u2); err != nil {
+		t.Fatalf("set displayNames: %v", err)
+	}
+
+	status, resp := h.createPost(authorToken, `{"content":"hello @samename","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	if ms := h.postData(t, resp)["mentions"].([]any); len(ms) != 0 {
+		t.Errorf("mentions = %v, want none (ambiguous fallback)", ms)
+	}
+}
+
+func TestMentions_UsernameChangeReresolvesToSameUUID(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "untrename")
+	ensureUsernameContract(t, h)
+
+	_, target := joinSecondMember(t, h, "untrename-t", uniID)
+	setUsername(t, h, target, "old_handle")
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "displayName" = 'Rename Target' WHERE "id" = $1`, target); err != nil {
+		t.Fatalf("set displayName: %v", err)
+	}
+
+	// Create with the old handle → stable UUID stored.
+	status, resp := h.createPost(authorToken, `{"content":"hi @old_handle","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	postID := h.postData(t, resp)["id"].(string)
+	ms := h.postData(t, resp)["mentions"].([]any)
+	if len(ms) != 1 || ms[0].(map[string]any)["userId"] != target {
+		t.Fatalf("initial mentions = %v, want single %s", ms, target)
+	}
+	// PostMention persists the UUID, never the handle string.
+	var stored string
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT "userId" FROM "PostMention" WHERE "postId" = $1`, postID).Scan(&stored); err != nil {
+		t.Fatalf("read PostMention: %v", err)
+	}
+	if stored != target {
+		t.Errorf("PostMention.userId = %q, want UUID %q (never a handle)", stored, target)
+	}
+
+	// Rename the handle; editing the post re-resolves via the new username.
+	setUsername(t, h, target, "new_handle")
+	if s, b := h.request(http.MethodPatch, "/posts/"+postID,
+		`{"content":"hi @new_handle"}`, authorToken); s != http.StatusOK {
+		t.Fatalf("patch = %d: %s", s, b)
+	}
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT "userId" FROM "PostMention" WHERE "postId" = $1`, postID).Scan(&stored); err != nil {
+		t.Fatalf("read PostMention after rename: %v", err)
+	}
+	if stored != target {
+		t.Errorf("after rename PostMention.userId = %q, want same UUID %q", stored, target)
+	}
+
+	// The retired handle no longer resolves (displayName does not match it).
+	if s, b := h.request(http.MethodPatch, "/posts/"+postID,
+		`{"content":"hi @old_handle"}`, authorToken); s != http.StatusOK {
+		t.Fatalf("patch old = %d: %s", s, b)
+	}
+	var count int
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM "PostMention" WHERE "postId" = $1`, postID).Scan(&count); err != nil {
+		t.Fatalf("count mentions: %v", err)
+	}
+	if count != 0 {
+		t.Errorf("mentions after revert to retired handle = %d, want 0", count)
+	}
+}
+
+func TestMentions_UsernameNotInUniversitySkipped(t *testing.T) {
+	h, authorToken, _ := setupMember(t, "untotheruni")
+	ensureUsernameContract(t, h)
+
+	// A second, unrelated university with a username owner there.
+	otherUni := h.seedUniversity("Other Uni", "other-"+uuid.NewString()[:8], true)
+	_, outsider := joinSecondMember(t, h, "untotheruni-o", otherUni)
+	setUsername(t, h, outsider, "outsider_handle")
+
+	// Same token claimed by nobody in the author's university → unresolved.
+	status, resp := h.createPost(authorToken, `{"content":"hi @outsider_handle","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	if ms := h.postData(t, resp)["mentions"].([]any); len(ms) != 0 {
+		t.Errorf("mentions = %v, want none (username owner not in this university)", ms)
+	}
+}
+
+// ─── Hashtags & mentions ─────────────────────────────────────────────────────
+
+func setDisplayName(t *testing.T, h *harness, token, name string) {
+	t.Helper()
+	st, body := h.request(http.MethodPatch, "/users/me", fmt.Sprintf(`{"displayName":%q}`, name), token)
+	if st != http.StatusOK {
+		t.Fatalf("set displayName = %d: %s", st, body)
+	}
+}
+
+func TestHashtags_ExtractedOnCreateAndListedByTag(t *testing.T) {
+	h, token, _ := setupMember(t, "hashcreate")
+
+	status, body := h.createPost(token,
+		`{"content":"Loving #CampusLife and #hackathon2026 today! #campuslife again","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	data := h.postData(t, body)
+	postID := data["id"].(string)
+
+	hashes, ok := data["hashtags"].([]any)
+	if !ok {
+		t.Fatalf("hashtags missing or not array: %v", data["hashtags"])
+	}
+	// Lowercased, unique, first-seen order.
+	want := []string{"campuslife", "hackathon2026"}
+	if len(hashes) != len(want) {
+		t.Fatalf("hashtags = %v, want %v", hashes, want)
+	}
+	for i, w := range want {
+		if hashes[i] != w {
+			t.Errorf("hashtags[%d] = %v, want %s", i, hashes[i], w)
+		}
+	}
+
+	// Detail includes the same hashtags.
+	status, body = h.request(http.MethodGet, "/posts/"+postID, "", token)
+	if status != http.StatusOK {
+		t.Fatalf("detail = %d: %s", status, body)
+	}
+	if hs := h.postData(t, body)["hashtags"]; len(hs.([]any)) != 2 {
+		t.Errorf("detail hashtags = %v, want 2", hs)
+	}
+
+	// Hashtag browse list returns the post.
+	status, body = h.request(http.MethodGet, "/hashtags/campuslife/posts", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("hashtag posts = %d: %s", status, body)
+	}
+	items := h.postListItems(t, body)
+	if len(items) != 1 {
+		t.Fatalf("hashtag items = %d, want 1", len(items))
+	}
+	if items[0]["id"] != postID {
+		t.Errorf("item id = %v, want %s", items[0]["id"], postID)
+	}
+}
+
+func TestHashtags_SearchSuggestAndUnknownTag(t *testing.T) {
+	h, token, _ := setupMember(t, "hashsearch")
+
+	if st, body := h.createPost(token, `{"content":"#physics101 notes","visibility":"PUBLIC"}`); st != http.StatusCreated {
+		t.Fatalf("create = %d: %s", st, body)
+	}
+	if st, body := h.createPost(token, `{"content":"#physicslab day","visibility":"PUBLIC"}`); st != http.StatusCreated {
+		t.Fatalf("create = %d: %s", st, body)
+	}
+
+	status, body := h.request(http.MethodGet, "/hashtags?q=phys", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("search = %d: %s", status, body)
+	}
+	var payload struct {
+		Data struct {
+			Items []map[string]any `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body), &payload); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(payload.Data.Items) != 2 {
+		t.Fatalf("suggest items = %d, want 2: %s", len(payload.Data.Items), body)
+	}
+	// Most-used first; both have 1 post so alphabetical.
+	names := []string{payload.Data.Items[0]["name"].(string), payload.Data.Items[1]["name"].(string)}
+	if names[0] != "physics101" || names[1] != "physicslab" {
+		t.Errorf("suggest order = %v, want [physics101 physicslab]", names)
+	}
+	if _, ok := payload.Data.Items[0]["postCount"]; !ok {
+		t.Error("suggest item missing postCount")
+	}
+
+	// Unknown hashtag → 404.
+	status, body = h.request(http.MethodGet, "/hashtags/nope123/posts", "", token)
+	if status != http.StatusNotFound {
+		t.Errorf("unknown tag = %d, want 404: %s", status, body)
+	}
+}
+
+func TestHashtags_UpdatePostResyncs(t *testing.T) {
+	h, token, _ := setupMember(t, "hashupdate")
+
+	status, body := h.createPost(token, `{"content":"#oldtag hello","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	postID := h.postData(t, body)["id"].(string)
+
+	status, body = h.request(http.MethodPatch, "/posts/"+postID,
+		`{"content":"#newtag world"}`, token)
+	if status != http.StatusOK {
+		t.Fatalf("update = %d: %s", status, body)
+	}
+	hashes := h.postData(t, body)["hashtags"].([]any)
+	if len(hashes) != 1 || hashes[0] != "newtag" {
+		t.Fatalf("hashtags after update = %v, want [newtag]", hashes)
+	}
+
+	// Old tag no longer lists the post.
+	status, body = h.request(http.MethodGet, "/hashtags/oldtag/posts", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("oldtag list = %d: %s", status, body)
+	}
+	if items := h.postListItems(t, body); len(items) != 0 {
+		t.Errorf("oldtag items = %d, want 0", len(items))
+	}
+}
+
+func TestHashtags_SoftDeletedPostExcludedFromTagList(t *testing.T) {
+	h, token, _ := setupMember(t, "hashdel")
+
+	status, body := h.createPost(token, `{"content":"#doomed post","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	postID := h.postData(t, body)["id"].(string)
+
+	if st, resp := h.request(http.MethodDelete, "/posts/"+postID, "", token); st != http.StatusOK {
+		t.Fatalf("delete = %d: %s", st, resp)
+	}
+
+	status, body = h.request(http.MethodGet, "/hashtags/doomed/posts", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("list = %d: %s", status, body)
+	}
+	if items := h.postListItems(t, body); len(items) != 0 {
+		t.Errorf("items after soft-delete = %d, want 0", len(items))
+	}
+}
+
+func TestMentions_ResolveAndAmbiguousSkipped(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "mentresolve")
+	adaToken := h.accessToken("ada-" + uuid.NewString() + "@example.com")
+	if st := h.joinUniversity(adaToken, uniID); st != http.StatusOK {
+		t.Fatalf("join ada = %d", st)
+	}
+	setDisplayName(t, h, authorToken, "Author Person")
+	setDisplayName(t, h, adaToken, "Ada Lovelace")
+
+	// Unique mention resolves (space-stripped match: @AdaLovelace → "Ada Lovelace").
+	status, body := h.createPost(authorToken,
+		`{"content":"hi @AdaLovelace and @nobodyhere","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	data := h.postData(t, body)
+	mentions, ok := data["mentions"].([]any)
+	if !ok {
+		t.Fatalf("mentions missing: %v", data["mentions"])
+	}
+	if len(mentions) != 1 {
+		t.Fatalf("mentions = %v, want exactly 1 resolved", mentions)
+	}
+	m0 := mentions[0].(map[string]any)
+	if m0["displayName"] != "Ada Lovelace" {
+		t.Errorf("mention displayName = %v, want Ada Lovelace", m0["displayName"])
+	}
+	if _, ok := m0["userId"]; !ok {
+		t.Error("mention missing userId")
+	}
+	var mentionEvents int
+	if err := h.db.Pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM "DomainEvent" WHERE "type"='user.mentioned' AND "aggregateId"=$1 AND "payload"->>'userId'=$2`, data["id"], m0["userId"]).Scan(&mentionEvents); err != nil {
+		t.Fatal(err)
+	}
+	if mentionEvents != 1 {
+		t.Errorf("user.mentioned events = %d, want one for resolved mention", mentionEvents)
+	}
+
+	// Two users with the same displayName in the same university → ambiguous, skipped.
+	bob1 := h.accessToken("bob1-" + uuid.NewString() + "@example.com")
+	bob2 := h.accessToken("bob2-" + uuid.NewString() + "@example.com")
+	if st := h.joinUniversity(bob1, uniID); st != http.StatusOK {
+		t.Fatalf("join bob1 = %d", st)
+	}
+	if st := h.joinUniversity(bob2, uniID); st != http.StatusOK {
+		t.Fatalf("join bob2 = %d", st)
+	}
+	setDisplayName(t, h, bob1, "Bob Twin")
+	setDisplayName(t, h, bob2, "Bob Twin")
+
+	status, body = h.createPost(authorToken,
+		`{"content":"hey @BobTwin","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create ambiguous = %d: %s", status, body)
+	}
+	if ms := h.postData(t, body)["mentions"].([]any); len(ms) != 0 {
+		t.Errorf("ambiguous mentions = %v, want 0", ms)
+	}
+}
+
+func TestMentions_ExactDisplayNameMatch(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "mentexact")
+	carol := h.accessToken("carol-" + uuid.NewString() + "@example.com")
+	if st := h.joinUniversity(carol, uniID); st != http.StatusOK {
+		t.Fatalf("join carol = %d", st)
+	}
+	setDisplayName(t, h, carol, "carol")
+
+	status, body := h.createPost(authorToken,
+		`{"content":"ping @carol","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	ms := h.postData(t, body)["mentions"].([]any)
+	if len(ms) != 1 {
+		t.Fatalf("mentions = %v, want 1", ms)
+	}
+	if ms[0].(map[string]any)["displayName"] != "carol" {
+		t.Errorf("displayName = %v", ms[0].(map[string]any)["displayName"])
+	}
+}
+
+// ─── Trending hashtags ───────────────────────────────────────────────────────
+
+func TestTrendingHashtags_RankedByRecentActivity(t *testing.T) {
+	h, token, _ := setupMember(t, "trendhash")
+
+	// "hot" appears twice, "cold" once — "hot" should rank first.
+	if s, b := h.createPost(token, `{"content":"first #hot","visibility":"PUBLIC"}`); s != http.StatusCreated {
+		t.Fatalf("create1 = %d: %s", s, b)
+	}
+	if s, b := h.createPost(token, `{"content":"second #hot again","visibility":"PUBLIC"}`); s != http.StatusCreated {
+		t.Fatalf("create2 = %d: %s", s, b)
+	}
+	if s, b := h.createPost(token, `{"content":"once #cold","visibility":"PUBLIC"}`); s != http.StatusCreated {
+		t.Fatalf("create3 = %d: %s", s, b)
+	}
+
+	status, body := h.request(http.MethodGet, "/hashtags/trending", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("trending = %d: %s", status, body)
+	}
+	var envelope struct {
+		Data struct {
+			Items []posts.TrendingHashtag `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body), &envelope); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	resp := envelope.Data
+	if len(resp.Items) < 2 {
+		t.Fatalf("items = %d, want >= 2: %s", len(resp.Items), body)
+	}
+	if resp.Items[0].Name != "hot" {
+		t.Errorf("first = %q, want hot", resp.Items[0].Name)
+	}
+	if resp.Items[0].PostCount != 2 || resp.Items[0].TotalCount != 2 {
+		t.Errorf("hot counts = window %d total %d, want 2/2", resp.Items[0].PostCount, resp.Items[0].TotalCount)
+	}
+	if resp.Items[1].Name != "cold" || resp.Items[1].PostCount != 1 {
+		t.Errorf("second = %+v, want cold/1", resp.Items[1])
+	}
+	if resp.Items[0].LastUsedAt.IsZero() {
+		t.Error("LastUsedAt zero")
+	}
+}
+
+func TestTrendingHashtags_ExcludesSoftDeletedAndUnknownWindow(t *testing.T) {
+	h, token, _ := setupMember(t, "trenddel")
+
+	// Create then delete a post so only deleted content carries #ghost.
+	status, resp := h.createPost(token, `{"content":"doomed #ghost","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	postID := h.postData(t, resp)["id"].(string)
+	if s, b := h.request(http.MethodDelete, "/posts/"+postID, "", token); s != http.StatusOK && s != http.StatusNoContent {
+		t.Fatalf("delete = %d: %s", s, b)
+	}
+
+	// Live post with #alive.
+	if s, b := h.createPost(token, `{"content":"ok #alive","visibility":"PUBLIC"}`); s != http.StatusCreated {
+		t.Fatalf("create2 = %d: %s", s, b)
+	}
+
+	status, body := h.request(http.MethodGet, "/hashtags/trending?windowDays=7&limit=5", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("trending = %d: %s", status, body)
+	}
+	var envelope2 struct {
+		Data struct {
+			Items []posts.TrendingHashtag `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body), &envelope2); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	names := map[string]int{}
+	for _, it := range envelope2.Data.Items {
+		names[it.Name] = it.PostCount
+	}
+	if _, ok := names["ghost"]; ok {
+		t.Errorf("ghost should be excluded (soft-deleted): %v", names)
+	}
+	if names["alive"] != 1 {
+		t.Errorf("alive count = %d, want 1: %v", names["alive"], names)
+	}
+}
+
+func TestTrendingHashtags_InvalidLimitRejected(t *testing.T) {
+	h, token, _ := setupMember(t, "trendbad")
+	status, body := h.request(http.MethodGet, "/hashtags/trending?limit=0", "", token)
+	if status != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", status, body)
+	}
+	status, body = h.request(http.MethodGet, "/hashtags/trending?windowDays=999", "", token)
+	if status != http.StatusBadRequest {
+		t.Fatalf("window status = %d, want 400: %s", status, body)
+	}
+}
+
+// ─── Media attachments ───────────────────────────────────────────────────────
+
+func TestMedia_CreateWithHttpsAttachments(t *testing.T) {
+	h, token, _ := setupMember(t, "mediaok")
+	body := `{"content":"pics","visibility":"PUBLIC","media":[
+		{"url":"https://cdn.example.com/a.png","type":"IMAGE"},
+		{"url":"https://cdn.example.com/b.mp4","type":"VIDEO","width":1280,"height":720}
+	]}`
+	status, resp := h.createPost(token, body)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	data := h.postData(t, resp)
+	media, ok := data["media"].([]any)
+	if !ok {
+		t.Fatalf("media missing: %v", data["media"])
+	}
+	if len(media) != 2 {
+		t.Fatalf("media len = %d, want 2", len(media))
+	}
+	m0 := media[0].(map[string]any)
+	if m0["url"] != "https://cdn.example.com/a.png" || m0["type"] != "IMAGE" {
+		t.Errorf("m0 = %v", m0)
+	}
+	if m0["sortOrder"] != float64(0) {
+		t.Errorf("m0 sortOrder = %v", m0["sortOrder"])
+	}
+	m1 := media[1].(map[string]any)
+	if m1["type"] != "VIDEO" || m1["sortOrder"] != float64(1) {
+		t.Errorf("m1 = %v", m1)
+	}
+	if m1["width"] != float64(1280) || m1["height"] != float64(720) {
+		t.Errorf("m1 dimensions = %v x %v", m1["width"], m1["height"])
+	}
+	if m1["id"] == nil || m1["id"] == "" {
+		t.Error("m1 missing id")
+	}
+}
+
+func TestMedia_RejectsNonHttpsAndBadShapes(t *testing.T) {
+	h, token, _ := setupMember(t, "mediabad")
+
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"http scheme", `{"content":"x","media":[{"url":"http://cdn.example.com/a.png"}]}`, "https"},
+		{"missing url", `{"content":"x","media":[{"type":"IMAGE"}]}`, "url must not be empty"},
+		{"bad type", `{"content":"x","media":[{"url":"https://cdn.example.com/a.png","type":"PDF"}]}`, "IMAGE or VIDEO"},
+		{"not array", `{"content":"x","media":"https://cdn.example.com/a.png"}`, "media must be an array"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, resp := h.createPost(token, tc.body)
+			if status != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", status, resp)
+			}
+			if !strings.Contains(resp, tc.want) {
+				t.Errorf("body = %s, want substring %q", resp, tc.want)
+			}
+		})
+	}
+}
+
+func TestMedia_TooManyAttachments(t *testing.T) {
+	h, token, _ := setupMember(t, "medialimit")
+	items := make([]string, 10)
+	for i := range items {
+		items[i] = fmt.Sprintf(`{"url":"https://cdn.example.com/%d.png"}`, i)
+	}
+	body := fmt.Sprintf(`{"content":"many","media":[%s]}`, strings.Join(items, ","))
+	status, resp := h.createPost(token, body)
+	if status != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", status, resp)
+	}
+	if !strings.Contains(resp, "at most 9") {
+		t.Errorf("body = %s", resp)
+	}
+}
+
+func TestMedia_UpdateReplacesAndClears(t *testing.T) {
+	h, token, _ := setupMember(t, "mediaupd")
+	status, resp := h.createPost(token,
+		`{"content":"one","visibility":"PUBLIC","media":[{"url":"https://cdn.example.com/1.png"}]}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	postID := h.postData(t, resp)["id"].(string)
+
+	// Replace with a new attachment.
+	status, resp = h.request(http.MethodPatch, "/posts/"+postID,
+		`{"media":[{"url":"https://cdn.example.com/2.png","type":"IMAGE"}]}`, token)
+	if status != http.StatusOK {
+		t.Fatalf("patch = %d: %s", status, resp)
+	}
+	media := h.postData(t, resp)["media"].([]any)
+	if len(media) != 1 || media[0].(map[string]any)["url"] != "https://cdn.example.com/2.png" {
+		t.Fatalf("media after replace = %v", media)
+	}
+
+	// Clear media with empty array.
+	status, resp = h.request(http.MethodPatch, "/posts/"+postID, `{"media":[]}`, token)
+	if status != http.StatusOK {
+		t.Fatalf("clear = %d: %s", status, resp)
+	}
+	if ms := h.postData(t, resp)["media"].([]any); len(ms) != 0 {
+		t.Errorf("media after clear = %v, want 0", ms)
+	}
+
+	// Omit media → unchanged (still empty).
+	status, resp = h.request(http.MethodPatch, "/posts/"+postID, `{"content":"still here"}`, token)
+	if status != http.StatusOK {
+		t.Fatalf("content patch = %d: %s", status, resp)
+	}
+	if ms := h.postData(t, resp)["media"].([]any); len(ms) != 0 {
+		t.Errorf("media after content-only patch = %v, want 0", ms)
+	}
+}
+
+func TestMedia_DefaultsToEmptyArrayOnDetailAndList(t *testing.T) {
+	h, token, _ := setupMember(t, "mediaempty")
+	status, resp := h.createPost(token, `{"content":"no media","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	postID := h.postData(t, resp)["id"].(string)
+	if ms := h.postData(t, resp)["media"].([]any); ms == nil || len(ms) != 0 {
+		t.Errorf("create media = %v, want []", ms)
+	}
+
+	status, resp = h.request(http.MethodGet, "/posts/"+postID, "", token)
+	if status != http.StatusOK {
+		t.Fatalf("detail = %d: %s", status, resp)
+	}
+	if ms := h.postData(t, resp)["media"].([]any); ms == nil || len(ms) != 0 {
+		t.Errorf("detail media = %v, want []", ms)
+	}
+
+	status, resp = h.request(http.MethodGet, "/users/"+h.getUserID(getEmailFromToken(t, h, token))+"/posts", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("list = %d: %s", status, resp)
+	}
+	items := h.postListItems(t, resp)
+	if len(items) != 1 {
+		t.Fatalf("items = %d", len(items))
+	}
+	if _, ok := items[0]["media"]; !ok {
+		t.Error("list item missing media key")
 	}
 }
 

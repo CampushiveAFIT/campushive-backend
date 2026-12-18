@@ -31,6 +31,7 @@ func (h *Handler) Register(feed chi.Router) {
 	feed.Get("/university", h.university)
 	feed.Get("/community/{id}", h.community)
 	feed.Get("/explore", h.explore)
+	feed.Get("/trending", h.trending)
 }
 
 func parseFeedLimit(r *http.Request) (int, error) {
@@ -110,6 +111,23 @@ func (h *Handler) community(w http.ResponseWriter, r *http.Request) {
 
 	viewerID := identity.PrincipalFromRequest(r).Subject
 	page, err := h.service.CommunityFeed(r.Context(), viewerID, id, limit, cursor)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, page)
+}
+
+func (h *Handler) trending(w http.ResponseWriter, r *http.Request) {
+	limit, err := parseFeedLimit(r)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	cursor := parseCursor(r)
+
+	viewerID := identity.PrincipalFromRequest(r).Subject
+	page, err := h.service.TrendingFeed(r.Context(), viewerID, limit, cursor)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
