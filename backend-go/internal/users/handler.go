@@ -113,10 +113,10 @@ func (h *Handler) updatePreferences(w http.ResponseWriter, r *http.Request) {
 	}
 
 	prefs := UserPreferenceView{
-		UserID:                 viewerID,
-		ProfileVisibility:      body.String("profileVisibility").Value(),
-		MessagingPrivacy:       body.String("messagingPrivacy").Value(),
-		FollowPrivacy:          body.String("followPrivacy").Value(),
+		UserID:            viewerID,
+		ProfileVisibility: body.String("profileVisibility").Value(),
+		MessagingPrivacy:  body.String("messagingPrivacy").Value(),
+		FollowPrivacy:     body.String("followPrivacy").Value(),
 	}
 	if body.String("emailDigestEnabled").Present() {
 		prefs.EmailDigestEnabled = body.String("emailDigestEnabled").Value() == "true"

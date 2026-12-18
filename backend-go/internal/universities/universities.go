@@ -36,13 +36,13 @@ type MembershipView struct {
 
 // VerificationHistoryEntry is a membership-scoped record of a verification status change.
 type VerificationHistoryEntry struct {
-	ID             string     `json:"id"`
-	MembershipID   string     `json:"membershipId"`
-	PreviousStatus string     `json:"previousStatus"`
-	NewStatus      string     `json:"newStatus"`
-	ActorID        string     `json:"actorId"`
-	Reason         *string    `json:"reason,omitempty"`
-	CreatedAt      time.Time  `json:"createdAt"`
+	ID             string    `json:"id"`
+	MembershipID   string    `json:"membershipId"`
+	PreviousStatus string    `json:"previousStatus"`
+	NewStatus      string    `json:"newStatus"`
+	ActorID        string    `json:"actorId"`
+	Reason         *string   `json:"reason,omitempty"`
+	CreatedAt      time.Time `json:"createdAt"`
 }
 
 // membershipRow is the internal DB shape of a UniversityMembership row.

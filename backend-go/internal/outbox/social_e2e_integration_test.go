@@ -167,10 +167,10 @@ func TestUsernameMentionEventFlowsThroughOutboxToUsernameOwner(t *testing.T) {
 	ctx := context.Background()
 	// Mirror Kilo's Identity schema contract in this disposable test database:
 	// nullable username plus a case-insensitive unique index.
-	if _, err := db.Pool.Exec(ctx, `ALTER TABLE "User" ADD COLUMN "username" TEXT`); err != nil {
+	if _, err := db.Pool.Exec(ctx, `ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "username" TEXT`); err != nil {
 		t.Fatalf("add User.username: %v", err)
 	}
-	if _, err := db.Pool.Exec(ctx, `CREATE UNIQUE INDEX "User_username_key" ON "User" (lower("username")) WHERE "username" IS NOT NULL`); err != nil {
+	if _, err := db.Pool.Exec(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS "User_username_key" ON "User" (lower("username")) WHERE "username" IS NOT NULL`); err != nil {
 		t.Fatalf("create username uniqueness index: %v", err)
 	}
 
