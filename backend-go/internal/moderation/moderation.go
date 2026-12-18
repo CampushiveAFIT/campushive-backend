@@ -100,31 +100,76 @@ func (s *Service) CreateReport(ctx context.Context, reporterID, targetType, targ
 	return report, nil
 }
 
-func (s *Service) ListReports(ctx context.Context, status string, limit int) ([]ReportView, error) {
-	args := []any{limit}
-	query := `
-		SELECT "id","reporterId","targetType","targetId","reason","details","status","reviewedById","reviewedAt","resolution","createdAt","updatedAt"
-		FROM "Report"`
-	if status != "" {
-		query += ` WHERE "status" = $2`
-		args = append(args, status)
-	}
-	query += ` ORDER BY "createdAt" DESC LIMIT $1`
-	rows, err := s.db.Pool.Query(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("list reports: %w", err)
-	}
-	defer rows.Close()
-	reports := make([]ReportView, 0)
-	for rows.Next() {
-		report, err := scanReportRows(rows)
+func (s *Service) ListReports(ctx context.Context, actorID, status string, limit int) ([]ReportView, error) {
+	var reports []ReportView
+	err := s.db.InTx(ctx, func(tx pgx.Tx) error {
+		scope, err := loadModeratorScope(ctx, tx, actorID)
 		if err != nil {
-			return nil, err
+			return fmt.Errorf("load current moderator permissions: %w", err)
 		}
-		reports = append(reports, report)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate reports: %w", err)
+		if !scope.global && len(scope.universityID) == 0 {
+			return httpx.Forbidden("You do not have permission to perform this action.")
+		}
+		universityIDs := make([]string, 0, len(scope.universityID))
+		for universityID := range scope.universityID {
+			universityIDs = append(universityIDs, universityID)
+		}
+		rows, err := tx.Query(ctx, `
+		SELECT r."id",r."reporterId",r."targetType",r."targetId",r."reason",r."details",r."status",
+		       r."reviewedById",r."reviewedAt",r."resolution",r."createdAt",r."updatedAt"
+		FROM "Report" r
+		LEFT JOIN "Post" p ON r."targetType" = 'POST' AND p."id" = r."targetId"
+		LEFT JOIN "Comment" c ON r."targetType" = 'COMMENT' AND c."id" = r."targetId"
+		LEFT JOIN "Post" cp ON cp."id" = c."postId"
+		LEFT JOIN "Community" cm ON r."targetType" = 'COMMUNITY' AND cm."id" = r."targetId"
+		LEFT JOIN "Event" e ON r."targetType" = 'EVENT' AND e."id" = r."targetId"
+		WHERE ($2 = '' OR r."status"::text = $2)
+		  AND (
+		    $3::boolean
+		    OR (
+		      r."targetType" = 'USER'
+		      AND EXISTS (
+		        SELECT 1
+		        FROM "User" target
+		        JOIN "UniversityMembership" membership ON membership."userId" = target."id"
+		        WHERE target."id" = r."targetId"
+		          AND target."isActive" = true
+		          AND membership."status" = 'ACTIVE'
+		          AND membership."universityId" = ANY($4::text[])
+		      )
+		    )
+		    OR COALESCE(
+		      CASE r."targetType"::text
+		        WHEN 'POST' THEN p."universityId"
+		        WHEN 'COMMENT' THEN cp."universityId"
+		        WHEN 'COMMUNITY' THEN cm."universityId"
+		        WHEN 'EVENT' THEN e."universityId"
+		      END,
+		      ''
+		    ) = ANY($4::text[])
+		  )
+		ORDER BY r."createdAt" DESC
+		LIMIT $1`,
+			limit, status, scope.global, universityIDs)
+		if err != nil {
+			return fmt.Errorf("list reports: %w", err)
+		}
+		defer rows.Close()
+		reports = make([]ReportView, 0)
+		for rows.Next() {
+			report, err := scanReportRows(rows)
+			if err != nil {
+				return err
+			}
+			reports = append(reports, report)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate reports: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return reports, nil
 }
@@ -133,6 +178,30 @@ func (s *Service) ResolveReport(ctx context.Context, moderatorID, reportID, stat
 	var report ReportView
 	now := s.now()
 	err := s.db.InTx(ctx, func(tx pgx.Tx) error {
+		var targetType, targetID string
+		err := tx.QueryRow(ctx, `
+			SELECT "targetType"::text,"targetId"
+			FROM "Report"
+			WHERE "id" = $1
+			FOR UPDATE`, reportID).Scan(&targetType, &targetID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return httpx.NewError(http.StatusNotFound, httpx.CodeNotFound, "Report not found.")
+		}
+		if err != nil {
+			return fmt.Errorf("load report target: %w", err)
+		}
+		scope, err := loadModeratorScope(ctx, tx, moderatorID)
+		if err != nil {
+			return fmt.Errorf("load current moderator permissions: %w", err)
+		}
+		allowed, err := scopeCanModerateTarget(ctx, tx, scope, targetType, targetID)
+		if err != nil {
+			return fmt.Errorf("check report target scope: %w", err)
+		}
+		if !allowed {
+			return httpx.Forbidden("You do not have permission to perform this action.")
+		}
+
 		row := tx.QueryRow(ctx, `
 			UPDATE "Report"
 			SET "status" = $1, "reviewedById" = $2, "reviewedAt" = $3,
@@ -140,7 +209,6 @@ func (s *Service) ResolveReport(ctx context.Context, moderatorID, reportID, stat
 			WHERE "id" = $5
 			RETURNING "id","reporterId","targetType","targetId","reason","details","status","reviewedById","reviewedAt","resolution","createdAt","updatedAt"`,
 			status, moderatorID, now, resolution, reportID)
-		var err error
 		report, err = scanReport(row)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -163,14 +231,31 @@ func (s *Service) ResolveReport(ctx context.Context, moderatorID, reportID, stat
 func (s *Service) SuspendUser(ctx context.Context, moderatorID, targetUserID, reason string) error {
 	now := s.now()
 	if err := s.db.InTx(ctx, func(tx pgx.Tx) error {
-		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM "User" WHERE "id" = $1)`, targetUserID).Scan(&exists); err != nil {
+		var targetActive bool
+		if err := tx.QueryRow(ctx,
+			`SELECT "isActive" FROM "User" WHERE "id" = $1 FOR UPDATE`, targetUserID,
+		).Scan(&targetActive); errors.Is(err, pgx.ErrNoRows) {
+			return httpx.NewError(http.StatusNotFound, httpx.CodeNotFound, "User not found.")
+		} else if err != nil {
 			return fmt.Errorf("verify suspension target: %w", err)
 		}
-		if !exists {
+		if !targetActive {
 			return httpx.NewError(http.StatusNotFound, httpx.CodeNotFound, "User not found.")
 		}
-		tag, err := tx.Exec(ctx, `UPDATE "User" SET "isActive" = false, "updatedAt" = $1 WHERE "id" = $2`, now, targetUserID)
+
+		scope, err := loadModeratorScope(ctx, tx, moderatorID)
+		if err != nil {
+			return fmt.Errorf("load current moderator permissions: %w", err)
+		}
+		allowed, err := scopeCanModerateTarget(ctx, tx, scope, "USER", targetUserID)
+		if err != nil {
+			return fmt.Errorf("check suspension target scope: %w", err)
+		}
+		if !allowed {
+			return httpx.Forbidden("You do not have permission to perform this action.")
+		}
+
+		tag, err := tx.Exec(ctx, `UPDATE "User" SET "isActive" = false, "updatedAt" = $1 WHERE "id" = $2 AND "isActive" = true`, now, targetUserID)
 		if err != nil {
 			return fmt.Errorf("suspend user: %w", err)
 		}

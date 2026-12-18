@@ -63,7 +63,7 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	feedAPI := routex.Authed(api, "/feed", guard)
 	searchAPI := routex.Authed(api, "/search", guard)
 	reportsAPI := routex.Authed(api, "/reports", guard)
-	moderationAPI := routex.Authed(api, "/moderation", guard, identity.RequireRoles("MODERATOR"))
+	moderationAPI := routex.Authed(api, "/moderation", guard, moderation.RequireCurrentModerator(deps.DB))
 
 	authHandler.Register(api, tokens)
 	userHandler.Register(usersAPI)

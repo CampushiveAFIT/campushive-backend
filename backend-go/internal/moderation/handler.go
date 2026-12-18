@@ -71,7 +71,7 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, httpx.ValidationMessage("status must be OPEN, REVIEWED, ACTIONED, or DISMISSED."))
 		return
 	}
-	reports, err := h.service.ListReports(r.Context(), status, 100)
+	reports, err := h.service.ListReports(r.Context(), identity.PrincipalFromRequest(r).Subject, status, 100)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
