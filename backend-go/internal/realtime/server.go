@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -20,18 +21,26 @@ import (
 
 // Server wraps the gsocketio server with notification-specific functionality.
 type Server struct {
-	sio           *sio.Server
-	auth          *AuthHandler
-	logger        *slog.Logger
-	db            *database.DB
-	disconnects   DisconnectBus
-	connectionsMu sync.Mutex
-	connections   map[string]map[string]sio.Conn
-	ready         chan struct{}
-	readyOnce     sync.Once
-	emitFunc      func(userID string, payload any)
-	corsOrigins   []string
+	sio             *sio.Server
+	auth            *AuthHandler
+	logger          *slog.Logger
+	db              *database.DB
+	disconnects     DisconnectBus
+	connectionsMu   sync.Mutex
+	connections     map[string]map[string]sio.Conn
+	reconcileCursor string
+	ready           chan struct{}
+	readyOnce       sync.Once
+	reconcileEvery  time.Duration
+	emitFunc        func(userID string, payload any)
+	corsOrigins     []string
 }
+
+const (
+	defaultDisconnectReconcileInterval = 30 * time.Second
+	disconnectReconcileBatchSize       = 500
+	disconnectReconcileTimeout         = 5 * time.Second
+)
 
 // NewServer creates a new realtime server.
 func NewServer(cfg config.Config, tokenService *auth.TokenService, logger *slog.Logger, databases ...*database.DB) *Server {
@@ -51,14 +60,15 @@ func NewServerWithDisconnectBus(cfg config.Config, tokenService *auth.TokenServi
 	}
 
 	srv := &Server{
-		sio:         sio.New(nil),
-		auth:        authHandler,
-		logger:      logger,
-		db:          db,
-		disconnects: disconnects,
-		connections: make(map[string]map[string]sio.Conn),
-		ready:       make(chan struct{}),
-		corsOrigins: normalizeOrigins(cfg.CORSOrigins),
+		sio:            sio.New(nil),
+		auth:           authHandler,
+		logger:         logger,
+		db:             db,
+		disconnects:    disconnects,
+		connections:    make(map[string]map[string]sio.Conn),
+		ready:          make(chan struct{}),
+		reconcileEvery: defaultDisconnectReconcileInterval,
+		corsOrigins:    normalizeOrigins(cfg.CORSOrigins),
 	}
 
 	// Setup default namespace handlers
@@ -299,6 +309,12 @@ func (s *Server) disconnectLocalUser(userID string) {
 
 func (s *Server) listenForUserDisconnects(ctx context.Context) {
 	delay := realtimeRetryDelay
+	interval := s.reconcileEvery
+	if interval <= 0 {
+		interval = defaultDisconnectReconcileInterval
+	}
+	reconcileTicker := time.NewTicker(interval)
+	defer reconcileTicker.Stop()
 	for ctx.Err() == nil {
 		messages, err := s.disconnects.SubscribeUserDisconnects(ctx)
 		if err != nil {
@@ -312,6 +328,9 @@ func (s *Server) listenForUserDisconnects(ctx context.Context) {
 			continue
 		}
 		delay = realtimeRetryDelay
+		if err := s.reconcileNextInactiveConnections(ctx); err != nil {
+			s.logger.Error("reconcile realtime connections after subscription", "error", err.Error())
+		}
 		s.readyOnce.Do(func() { close(s.ready) })
 		for {
 			select {
@@ -320,6 +339,10 @@ func (s *Server) listenForUserDisconnects(ctx context.Context) {
 					goto subscriptionEnded
 				}
 				s.disconnectLocalUser(userID)
+			case <-reconcileTicker.C:
+				if err := s.reconcileNextInactiveConnections(ctx); err != nil {
+					s.logger.Error("reconcile inactive realtime connections", "error", err.Error())
+				}
 			case <-ctx.Done():
 				return
 			}
@@ -333,6 +356,92 @@ func (s *Server) listenForUserDisconnects(ctx context.Context) {
 			return
 		}
 	}
+}
+
+func (s *Server) reconcileNextInactiveConnections(ctx context.Context) error {
+	if s.db == nil || s.db.Pool == nil {
+		return errors.New("realtime reconciliation database is unavailable")
+	}
+	userIDs := s.connectedUserIDs()
+	if len(userIDs) == 0 {
+		s.connectionsMu.Lock()
+		s.reconcileCursor = ""
+		s.connectionsMu.Unlock()
+		return nil
+	}
+
+	s.connectionsMu.Lock()
+	start := sort.SearchStrings(userIDs, s.reconcileCursor)
+	if start < len(userIDs) && userIDs[start] <= s.reconcileCursor {
+		start++
+	}
+	if start >= len(userIDs) {
+		start = 0
+	}
+	end := min(start+disconnectReconcileBatchSize, len(userIDs))
+	batch := userIDs[start:end]
+	s.connectionsMu.Unlock()
+
+	if err := s.reconcileInactiveUsers(ctx, batch); err != nil {
+		return err
+	}
+	s.connectionsMu.Lock()
+	if end == len(userIDs) {
+		s.reconcileCursor = ""
+	} else {
+		s.reconcileCursor = batch[len(batch)-1]
+	}
+	s.connectionsMu.Unlock()
+	return nil
+}
+
+func (s *Server) connectedUserIDs() []string {
+	s.connectionsMu.Lock()
+	defer s.connectionsMu.Unlock()
+	userIDs := make([]string, 0, len(s.connections))
+	for userID := range s.connections {
+		userIDs = append(userIDs, userID)
+	}
+	sort.Strings(userIDs)
+	return userIDs
+}
+
+func (s *Server) reconcileInactiveUsers(ctx context.Context, userIDs []string) error {
+	if len(userIDs) == 0 {
+		return nil
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, disconnectReconcileTimeout)
+	defer cancel()
+	activeIDs := make(map[string]struct{}, len(userIDs))
+	for start := 0; start < len(userIDs); start += disconnectReconcileBatchSize {
+		end := min(start+disconnectReconcileBatchSize, len(userIDs))
+		rows, err := s.db.Pool.Query(queryCtx,
+			`SELECT "id" FROM "User" WHERE "id" = ANY($1::text[]) AND "isActive" = true`,
+			userIDs[start:end])
+		if err != nil {
+			return fmt.Errorf("load active realtime recipients: %w", err)
+		}
+		for rows.Next() {
+			var userID string
+			if err := rows.Scan(&userID); err != nil {
+				rows.Close()
+				return fmt.Errorf("scan active realtime recipient: %w", err)
+			}
+			activeIDs[userID] = struct{}{}
+		}
+		rowsErr := rows.Err()
+		rows.Close()
+		if rowsErr != nil {
+			return fmt.Errorf("iterate active realtime recipients: %w", rowsErr)
+		}
+	}
+
+	for _, userID := range userIDs {
+		if _, active := activeIDs[userID]; !active {
+			s.disconnectLocalUser(userID)
+		}
+	}
+	return nil
 }
 
 func (s *Server) WaitReady(ctx context.Context) error {
