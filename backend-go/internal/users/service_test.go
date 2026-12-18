@@ -94,6 +94,49 @@ func TestUpdateProfileMatchesLegacyColumnSemantics(t *testing.T) {
 	}
 }
 
+func TestMessagingPrivacyCreationReadAndUpdateDefault(t *testing.T) {
+	testutil.SkipIfNoDatabase(t)
+	testutil.ResetDatabase(t)
+	db := testutil.OpenDB(t)
+	defer db.Close()
+	ctx := context.Background()
+	service := NewService(db)
+	userID := uuid.NewString()
+	if _, err := db.Pool.Exec(ctx, `
+		INSERT INTO "User" ("id","email","passwordHash","role","verificationStatus","createdAt","updatedAt")
+		VALUES ($1,$2,'hash','STUDENT','UNVERIFIED',now(),now())`, userID, userID+"@example.com"); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	initial, err := service.Me(ctx, userID)
+	if err != nil {
+		t.Fatalf("Me: %v", err)
+	}
+	if initial.MessagingPrivacy != MessagingPrivacyAnyone {
+		t.Fatalf("created user privacy=%q; want ANYONE", initial.MessagingPrivacy)
+	}
+	updated, err := service.UpdateProfile(ctx, userID, ProfileUpdate{MessagingPrivacy: UpdateValue{Present: true, Text: string(MessagingPrivacyFollowers)}})
+	if err != nil {
+		t.Fatalf("set messagingPrivacy: %v", err)
+	}
+	if updated.MessagingPrivacy != MessagingPrivacyFollowers {
+		t.Fatalf("updated privacy=%q; want FOLLOWERS", updated.MessagingPrivacy)
+	}
+	readAgain, err := service.Me(ctx, userID)
+	if err != nil {
+		t.Fatalf("read updated profile: %v", err)
+	}
+	if readAgain.MessagingPrivacy != MessagingPrivacyFollowers {
+		t.Fatalf("read privacy=%q; want FOLLOWERS", readAgain.MessagingPrivacy)
+	}
+	unchanged, err := service.UpdateProfile(ctx, userID, ProfileUpdate{})
+	if err != nil {
+		t.Fatalf("empty profile update: %v", err)
+	}
+	if unchanged.MessagingPrivacy != MessagingPrivacyFollowers {
+		t.Fatalf("omitted privacy reset to %q; want FOLLOWERS", unchanged.MessagingPrivacy)
+	}
+}
+
 func TestMeHidesInactiveUsers(t *testing.T) {
 	testutil.SkipIfNoDatabase(t)
 	testutil.ResetDatabase(t)

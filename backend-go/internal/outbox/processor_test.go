@@ -286,6 +286,14 @@ func TestUnsupportedDomainEventIsRetriedInsteadOfMarkedDone(t *testing.T) {
 	}
 }
 
+func TestPostCreatedIsAnIntentionalNotificationNoop(t *testing.T) {
+	p := NewProcessor(&database.DB{}, &recordingEmitter{}, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	err := p.processEvent(context.Background(), DomainEventRow{Type: "post.created", Payload: []byte(`{"postId":"post-1"}`)})
+	if err != nil {
+		t.Fatalf("post.created notification no-op: %v", err)
+	}
+}
+
 type recordingEmitter struct {
 	mu         sync.Mutex
 	userIDs    []string
@@ -443,6 +451,50 @@ func TestDuplicateDeliveryUsesStableNotificationIdentity(t *testing.T) {
 	}
 }
 
+func TestRealtimeFailureDoesNotBlockSuccessfulPush(t *testing.T) {
+	db := openOutboxTestDB(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := db.Pool.Exec(context.Background(), `INSERT INTO "User" ("id") VALUES ('recipient')`); err != nil {
+		t.Fatal(err)
+	}
+	seedDelivery(t, db, "notification-rt-fails", "recipient", "push-independent-1", "notification.push", now)
+	seedDelivery(t, db, "notification-rt-fails", "recipient", "rt-independent-1", "notification.realtime", now)
+	emitter := &recordingEmitter{failedOnce: true}
+	pusher := &recordingPusher{}
+	p := NewProcessor(db, emitter, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), pusher)
+	p.SetClock(func() time.Time { return now })
+	if n, err := p.ProcessBatch(context.Background(), 2); err != nil || n != 1 {
+		t.Fatalf("ProcessBatch=%d,%v; want one successful lane", n, err)
+	}
+	assertDeliveryState(t, db, "push-independent-1", "DONE", 0, "")
+	assertDeliveryState(t, db, "rt-independent-1", "PENDING", 1, "")
+	if len(pusher.calls) != 1 || emitter.calls != 1 {
+		t.Fatalf("push calls=%d realtime calls=%d; want 1 each", len(pusher.calls), emitter.calls)
+	}
+}
+
+func TestPushFailureDoesNotBlockSuccessfulRealtime(t *testing.T) {
+	db := openOutboxTestDB(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := db.Pool.Exec(context.Background(), `INSERT INTO "User" ("id") VALUES ('recipient')`); err != nil {
+		t.Fatal(err)
+	}
+	seedDelivery(t, db, "notification-push-fails", "recipient", "push-independent-2", "notification.push", now)
+	seedDelivery(t, db, "notification-push-fails", "recipient", "rt-independent-2", "notification.realtime", now)
+	emitter := &recordingEmitter{}
+	pusher := &recordingPusher{failNext: true}
+	p := NewProcessor(db, emitter, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), pusher)
+	p.SetClock(func() time.Time { return now })
+	if n, err := p.ProcessBatch(context.Background(), 2); err != nil || n != 1 {
+		t.Fatalf("ProcessBatch=%d,%v; want one successful lane", n, err)
+	}
+	assertDeliveryState(t, db, "push-independent-2", "PENDING", 1, "")
+	assertDeliveryState(t, db, "rt-independent-2", "DONE", 0, "")
+	if len(pusher.calls) != 1 || emitter.calls != 1 {
+		t.Fatalf("push calls=%d realtime calls=%d; want 1 each", len(pusher.calls), emitter.calls)
+	}
+}
+
 func assertDeliveryState(t *testing.T, db *database.DB, id, status string, attempts int, errorFragment string) {
 	t.Helper()
 	var gotStatus string
@@ -468,8 +520,8 @@ func TestNotificationDomainEventsAndPushRecoveryEndToEnd(t *testing.T) {
 		}
 	}
 	for _, seed := range []string{
-		`INSERT INTO "Post" ("id","authorId") VALUES ('post-like','post-owner'),('post-comment','post-owner'),('post-mention','actor')`,
-		`INSERT INTO "PostMention" ("postId","userId") VALUES ('post-mention','mention-user')`,
+		`INSERT INTO "Post" ("id","authorId","deletedAt") VALUES ('post-like','post-owner',NULL),('post-comment','post-owner',NULL),('post-mention','actor',NULL),('post-deleted','actor',CURRENT_TIMESTAMP),('post-missing-link','actor',NULL)`,
+		`INSERT INTO "PostMention" ("postId","userId") VALUES ('post-mention','mention-user'),('post-mention','actor')`,
 		`INSERT INTO "Comment" ("id","postId","content") VALUES ('comment-1','post-comment','Nice work')`,
 		`INSERT INTO "Follow" ("id","followerId","followingId") VALUES ('follow-1','actor','follower-owner')`,
 		`INSERT INTO "Event" ("id","status") VALUES ('event-1','CANCELLED')`,
@@ -519,6 +571,16 @@ func TestNotificationDomainEventsAndPushRecoveryEndToEnd(t *testing.T) {
 	}
 	if err := p.processEvent(context.Background(), DomainEventRow{ID: "source-4", Type: "user.mentioned", ActorID: &actorID, Payload: []byte(`{"postId":"post-mention","userId":"mention-user"}`)}); err != nil {
 		t.Fatalf("replay mention handler: %v", err)
+	}
+	for _, mention := range []struct{ postID, recipient string }{
+		{"post-mention", "actor"}, // self mention
+		{"post-deleted", "mention-user"},
+		{"post-missing-link", "mention-user"},
+	} {
+		payload := fmt.Sprintf(`{"postId":%q,"userId":%q}`, mention.postID, mention.recipient)
+		if err := p.processEvent(context.Background(), DomainEventRow{Type: "user.mentioned", ActorID: &actorID, Payload: []byte(payload)}); err != nil {
+			t.Fatalf("ignored mention (%s,%s): %v", mention.postID, mention.recipient, err)
+		}
 	}
 	if err := db.Pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM "Notification"`).Scan(&notificationsCount); err != nil || notificationsCount != 5 {
 		t.Fatalf("notification count after source replay = %d, err %v; want 5", notificationsCount, err)
