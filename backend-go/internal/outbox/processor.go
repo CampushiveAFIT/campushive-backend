@@ -120,7 +120,18 @@ func (p *Processor) ProcessBatch(ctx context.Context, batchSize int) (int, error
 				continue
 			}
 			p.logger.Error("failed to process domain event", "eventId", e.ID, "type", e.Type, "error", err)
-			if markErr := p.markFailed(ctx, e, err.Error()); markErr != nil {
+			stateCtx := ctx
+			var cancel context.CancelFunc
+			if ctx.Err() != nil {
+				// A canceled worker context must not prevent persisting the retry.
+				// The event's lease remains the crash-recovery fallback if DB is down.
+				stateCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			}
+			markErr := p.markFailed(stateCtx, e, err.Error())
+			if cancel != nil {
+				cancel()
+			}
+			if markErr != nil {
 				batchErr = errors.Join(batchErr, markErr)
 			}
 		} else {

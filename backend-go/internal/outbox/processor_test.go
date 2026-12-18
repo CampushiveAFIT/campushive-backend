@@ -333,6 +333,14 @@ type recordingPusher struct {
 	failure  error
 }
 
+type cancelWaitingPusher struct{ started chan struct{} }
+
+func (p *cancelWaitingPusher) SendToUser(ctx context.Context, _ string, _ push.Payload) error {
+	close(p.started)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 func (p *recordingPusher) SendToUser(_ context.Context, userID string, payload push.Payload) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -513,6 +521,37 @@ func TestCanceledProviderContextIsRetried(t *testing.T) {
 		t.Fatalf("ProcessBatch=%d,%v; want retryable result", n, err)
 	}
 	assertDeliveryState(t, db, "push-context", "PENDING", 1, "")
+}
+
+func TestWorkerContextCancellationPersistsRetry(t *testing.T) {
+	db := openOutboxTestDB(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := db.Pool.Exec(context.Background(), `INSERT INTO "User" ("id") VALUES ('recipient')`); err != nil {
+		t.Fatal(err)
+	}
+	seedDelivery(t, db, "notification-worker-cancel", "recipient", "push-worker-cancel", "notification.push", now)
+	pusher := &cancelWaitingPusher{started: make(chan struct{})}
+	p := NewProcessor(db, &recordingEmitter{}, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), pusher)
+	p.SetClock(func() time.Time { return now })
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct {
+		processed int
+		err       error
+	}, 1)
+	go func() {
+		processed, err := p.ProcessBatch(ctx, 1)
+		done <- struct {
+			processed int
+			err       error
+		}{processed, err}
+	}()
+	<-pusher.started
+	cancel()
+	result := <-done
+	if result.err != nil || result.processed != 0 {
+		t.Fatalf("ProcessBatch=%d,%v; want zero processed with retry recorded", result.processed, result.err)
+	}
+	assertDeliveryState(t, db, "push-worker-cancel", "PENDING", 1, "context canceled")
 }
 
 func TestMissingCheckedEmitterFailsClosedAndRetries(t *testing.T) {
