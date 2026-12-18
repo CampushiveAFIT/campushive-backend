@@ -1181,10 +1181,10 @@ func (s *Service) Bookmark(ctx context.Context, viewerID, postID string) (map[st
 }
 
 // Unbookmark is idempotent: unbookmarking a post that is not bookmarked succeeds.
+// Ownership is the viewer's own Bookmark row — no post-visibility gate — so a
+// viewer can always clean up a bookmark even after the post becomes invisible
+// or soft-deleted (the response does not reveal whether the post exists).
 func (s *Service) Unbookmark(ctx context.Context, viewerID, postID string) (map[string]any, error) {
-	if _, _, err := s.gate(ctx, viewerID, postID); err != nil {
-		return nil, err
-	}
 	if _, err := s.db.Pool.Exec(ctx,
 		`DELETE FROM "Bookmark" WHERE "userId" = $1 AND "postId" = $2`,
 		viewerID, postID); err != nil {
@@ -1265,7 +1265,17 @@ func (s *Service) ListBookmarks(ctx context.Context, viewerID string, page httpx
 
 	items := make([]PostView, 0, len(prows))
 	for _, p := range prows {
-		// Every item in this list is a bookmark of the viewer.
+		// Re-check visibility: a post may have become invisible since it was
+		// bookmarked (visibility tightened, author blocked viewer, etc.).
+		if !CanViewPost(vctx, PostAccess{
+			AuthorID:     p.AuthorID,
+			UniversityID: p.UniversityID,
+			CommunityID:  p.CommunityID,
+			Visibility:   p.Visibility,
+			DeletedAt:    p.DeletedAt,
+		}) {
+			continue
+		}
 		items = append(items, toPostView(p, liked[p.ID], true, vctx))
 	}
 	if err := decorateWithTagsAndMedia(ctx, s.db, items); err != nil {

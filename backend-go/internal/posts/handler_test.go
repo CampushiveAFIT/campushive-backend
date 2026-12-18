@@ -770,6 +770,189 @@ func TestListBookmarks_CursorPaginatesAndSkipsSoftDeleted(t *testing.T) {
 	}
 }
 
+// ─── Bookmark privacy verification ───────────────────────────────────────────
+
+func TestBookmark_ListExcludesVisibilityTightenedPosts(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "bmvis")
+	viewerToken := h.accessToken("bmvis-viewer-" + uuid.NewString() + "@example.com")
+	if s, b := h.request(http.MethodPost, "/users/me/university",
+		fmt.Sprintf(`{"universityId":%q}`, uniID), viewerToken); s != http.StatusOK {
+		t.Fatalf("viewer join = %d: %s", s, b)
+	}
+
+	status, resp := h.createPost(authorToken, `{"content":"bm vis public","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	postID := h.postData(t, resp)["id"].(string)
+	if s, b := h.request(http.MethodPost, "/posts/"+postID+"/bookmark", "", viewerToken); s != http.StatusOK {
+		t.Fatalf("bookmark = %d: %s", s, b)
+	}
+
+	status, body := h.request(http.MethodGet, "/users/me/bookmarks", "", viewerToken)
+	if status != http.StatusOK {
+		t.Fatalf("list = %d: %s", status, body)
+	}
+	if n := len(h.postListItems(t, body)); n != 1 {
+		t.Fatalf("items while public = %d, want 1", n)
+	}
+
+	if s, b := h.request(http.MethodPatch, "/posts/"+postID,
+		`{"visibility":"FOLLOWERS"}`, authorToken); s != http.StatusOK {
+		t.Fatalf("tighten = %d: %s", s, b)
+	}
+
+	status, body = h.request(http.MethodGet, "/users/me/bookmarks", "", viewerToken)
+	if status != http.StatusOK {
+		t.Fatalf("list after tighten = %d: %s", status, body)
+	}
+	if n := len(h.postListItems(t, body)); n != 0 {
+		t.Errorf("items after tighten = %d, want 0 (privacy leak): %s", n, body)
+	}
+
+	if s, b := h.request(http.MethodPost, "/posts/"+postID+"/bookmark", "", viewerToken); s != http.StatusNotFound {
+		t.Errorf("re-bookmark invisible = %d, want 404: %s", s, b)
+	}
+
+	if s, b := h.request(http.MethodDelete, "/posts/"+postID+"/bookmark", "", viewerToken); s != http.StatusOK {
+		t.Errorf("unbookmark invisible = %d, want 200: %s", s, b)
+	}
+}
+
+func TestBookmark_UnbookmarkSoftDeletedSucceeds(t *testing.T) {
+	h, token, _ := setupMember(t, "bmsoftdel")
+	status, resp := h.createPost(token, `{"content":"bm soft del","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	postID := h.postData(t, resp)["id"].(string)
+	if s, b := h.request(http.MethodPost, "/posts/"+postID+"/bookmark", "", token); s != http.StatusOK {
+		t.Fatalf("bookmark = %d: %s", s, b)
+	}
+	if s, b := h.request(http.MethodDelete, "/posts/"+postID, "", token); s != http.StatusOK && s != http.StatusNoContent {
+		t.Fatalf("delete post = %d: %s", s, b)
+	}
+	status, body := h.request(http.MethodGet, "/users/me/bookmarks", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("list = %d: %s", status, body)
+	}
+	if n := len(h.postListItems(t, body)); n != 0 {
+		t.Errorf("soft-deleted in bookmarks = %d, want 0", n)
+	}
+	if s, b := h.request(http.MethodDelete, "/posts/"+postID+"/bookmark", "", token); s != http.StatusOK {
+		t.Errorf("unbookmark soft-deleted = %d, want 200: %s", s, b)
+	}
+}
+
+// ─── Mention edge cases ───────────────────────────────────────────────────────
+
+func TestMentions_DeactivatedAccountNotResolved(t *testing.T) {
+	h, token, uniID := setupMember(t, "mentdeact")
+	otherEmail := "mentdeact-other-" + uuid.NewString() + "@example.com"
+	otherToken := h.accessToken(otherEmail)
+	if s, b := h.request(http.MethodPost, "/users/me/university",
+		fmt.Sprintf(`{"universityId":%q}`, uniID), otherToken); s != http.StatusOK {
+		t.Fatalf("join = %d: %s", s, b)
+	}
+	otherID := h.getUserID(otherEmail)
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "displayName" = 'Deactivate Me' WHERE "id" = $1`, otherID); err != nil {
+		t.Fatalf("set displayName: %v", err)
+	}
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "isActive" = false WHERE "id" = $1`, otherID); err != nil {
+		t.Fatalf("deactivate: %v", err)
+	}
+
+	status, resp := h.createPost(token, `{"content":"ping @DeactivateMe","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	ms := h.postData(t, resp)["mentions"].([]any)
+	if len(ms) != 0 {
+		t.Errorf("mentions = %v, want none for deactivated account", ms)
+	}
+	var events int
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM "DomainEvent" WHERE "type"='user.mentioned' AND "aggregateId"=$1`,
+		h.postData(t, resp)["id"]).Scan(&events); err != nil {
+		t.Fatalf("count events: %v", err)
+	}
+	if events != 0 {
+		t.Errorf("user.mentioned events = %d, want 0", events)
+	}
+}
+
+func TestMentions_DuplicateTokensCollapseToOne(t *testing.T) {
+	h, token, _ := setupMember(t, "mentdup")
+	email := "mentdup-target-" + uuid.NewString() + "@example.com"
+	tok := h.accessToken(email)
+	var uniID string
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT "universityId" FROM "UniversityMembership" WHERE "userId" = $1 LIMIT 1`,
+		h.getUserID(getEmailFromToken(t, h, token))).Scan(&uniID); err != nil {
+		t.Fatalf("uni: %v", err)
+	}
+	if s, b := h.request(http.MethodPost, "/users/me/university",
+		fmt.Sprintf(`{"universityId":%q}`, uniID), tok); s != http.StatusOK {
+		t.Fatalf("join = %d: %s", s, b)
+	}
+	targetID := h.getUserID(email)
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "displayName" = 'Dup Target' WHERE "id" = $1`, targetID); err != nil {
+		t.Fatalf("set name: %v", err)
+	}
+
+	status, resp := h.createPost(token,
+		`{"content":"@DupTarget @duptarget @DupTarget hi @DupTarget","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	ms := h.postData(t, resp)["mentions"].([]any)
+	if len(ms) != 1 {
+		t.Fatalf("mentions = %v, want exactly 1", ms)
+	}
+	if ms[0].(map[string]any)["userId"] != targetID {
+		t.Errorf("mention userId = %v, want %s", ms[0].(map[string]any)["userId"], targetID)
+	}
+	var events int
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM "DomainEvent" WHERE "type"='user.mentioned' AND "aggregateId"=$1 AND "payload"->>'userId'=$2`,
+		h.postData(t, resp)["id"], targetID).Scan(&events); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if events != 1 {
+		t.Errorf("user.mentioned events = %d, want 1", events)
+	}
+}
+
+func TestMentions_MalformedAndUnknownTokensSkipped(t *testing.T) {
+	h, token, _ := setupMember(t, "mentmal")
+	cases := []struct {
+		name         string
+		content      string
+		wantMentions int
+	}{
+		{"bare at", "hello @ world", 0},
+		{"double at", "hi @@nobody", 0},
+		{"unknown", "@definitely_nobody_404", 0},
+		{"email like", "contact me@example.com now", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, resp := h.createPost(token,
+				fmt.Sprintf(`{"content":%q,"visibility":"PUBLIC"}`, tc.content))
+			if status != http.StatusCreated {
+				t.Fatalf("create = %d: %s", status, resp)
+			}
+			ms := h.postData(t, resp)["mentions"].([]any)
+			if len(ms) != tc.wantMentions {
+				t.Errorf("mentions = %v, want %d", ms, tc.wantMentions)
+			}
+		})
+	}
+}
+
 // ─── Hashtags & mentions ─────────────────────────────────────────────────────
 
 func setDisplayName(t *testing.T, h *harness, token, name string) {
