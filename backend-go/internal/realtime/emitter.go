@@ -5,9 +5,6 @@ import (
 	"errors"
 )
 
-// ErrNotificationRecipientInactive means delivery is permanently suppressed
-// because the recipient is confirmed absent or inactive. Infrastructure
-// failures must remain ordinary errors so the outbox retries them.
 var ErrNotificationRecipientInactive = errors.New("notification recipient is inactive")
 
 // Emitter is the interface for emitting realtime events.
@@ -19,9 +16,9 @@ type Emitter interface {
 	EmitMessageDeleted(userIDs []string, payload any)
 }
 
-// CheckedNotificationEmitter is implemented by servers that can verify the
-// recipient remains eligible for delivery and report transport failures to
-// the durable notification outbox.
+// CheckedNotificationEmitter is an optional notification-only capability.
+// It reports account-gate and observable emission failures to the outbox.
+// Transport errors are retryable only when the underlying emitter surfaces them.
 type CheckedNotificationEmitter interface {
 	EmitNotificationToUser(ctx context.Context, userID string, payload any) error
 }

@@ -387,6 +387,38 @@ func TestRefreshReuseBurnsTheFamily(t *testing.T) {
 	}
 }
 
+func TestSuspensionImmediatelyRejectsIssuedAccessToken(t *testing.T) {
+	h := newHarness(t)
+	emailAddress := "suspended-access-" + uuid.NewString() + "@example.com"
+	h.register(emailAddress)
+	login := h.login(emailAddress, testPassword).decode(t)
+
+	before := h.get("/users/me", login.Data.AccessToken)
+	if before.status != http.StatusOK {
+		t.Fatalf("access token before suspension = %d: %s", before.status, before.body)
+	}
+
+	var userID string
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT "id" FROM "User" WHERE "email" = $1`, emailAddress,
+	).Scan(&userID); err != nil {
+		t.Fatalf("find suspended user: %v", err)
+	}
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`UPDATE "User" SET "isActive" = false, "updatedAt" = now() WHERE "id" = $1`,
+		userID); err != nil {
+		t.Fatalf("suspend user: %v", err)
+	}
+
+	after := h.get("/users/me", login.Data.AccessToken)
+	if after.status != http.StatusUnauthorized {
+		t.Fatalf("suspended access token = %d, want 401: %s", after.status, after.body)
+	}
+	if !strings.Contains(after.body, `"code":"EXPIRED_TOKEN"`) {
+		t.Errorf("unexpected suspended-token response: %s", after.body)
+	}
+}
+
 func TestLogoutRevokesOnce(t *testing.T) {
 	h := newHarness(t)
 	emailAddress := "logout-" + uuid.NewString() + "@example.com"

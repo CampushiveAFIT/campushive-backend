@@ -10,6 +10,7 @@ import (
 	"campus-hive/backend-go/internal/httpserver"
 	"campus-hive/backend-go/internal/identity"
 	"campus-hive/backend-go/internal/messaging"
+	"campus-hive/backend-go/internal/moderation"
 	"campus-hive/backend-go/internal/notifications"
 	"campus-hive/backend-go/internal/openapi"
 	"campus-hive/backend-go/internal/posts"
@@ -39,10 +40,15 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	eventsHandler := events.NewHandler(deps.DB)
 	feedHandler := feed.NewHandler(deps.DB)
 	searchHandler := search.NewHandler(deps.DB)
+	var userSocketDisconnector moderation.UserSocketDisconnector
+	if candidate, ok := deps.Realtime.(moderation.UserSocketDisconnector); ok {
+		userSocketDisconnector = candidate
+	}
+	moderationHandler := moderation.NewHandler(moderation.NewService(deps.DB, userSocketDisconnector))
 
-// Every controller below is guarded by JwtAccessGuard in the legacy
-// reference, so each shared prefix is mounted once with its guard.
-	guard := identity.Authenticate(tokens)
+	// Every controller below is guarded by JwtAccessGuard in the legacy
+	// reference, so each shared prefix is mounted once with its guard.
+	guard := identity.Authenticate(auth.NewActiveAccountVerifier(tokens, deps.DB))
 	usersAPI := routex.Authed(api, "/users", guard)
 	universitiesAPI := routex.Authed(api, "/universities", guard)
 	communitiesAPI := routex.Authed(api, "/communities", guard)
@@ -56,6 +62,8 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	messagesAPI := routex.Authed(api, "/messages", guard)
 	feedAPI := routex.Authed(api, "/feed", guard)
 	searchAPI := routex.Authed(api, "/search", guard)
+	reportsAPI := routex.Authed(api, "/reports", guard)
+	moderationAPI := routex.Authed(api, "/moderation", guard, moderation.RequireCurrentModerator(deps.DB))
 
 	authHandler.Register(api, tokens)
 	userHandler.Register(usersAPI)
@@ -69,8 +77,10 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	eventsHandler.Register(eventsAPI, ticketsAPI, usersAPI, universitiesAPI, communitiesAPI)
 	feedHandler.Register(feedAPI)
 	searchHandler.Register(searchAPI)
+	moderationHandler.Register(reportsAPI, moderationAPI)
 
 	documentAuthPaths(document)
 	documentUserPaths(document)
 	documentUniversityPaths(document)
+	documentModerationPaths(document)
 }

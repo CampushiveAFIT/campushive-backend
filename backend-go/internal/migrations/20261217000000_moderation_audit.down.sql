@@ -1,0 +1,8 @@
+ALTER TABLE "AuditLog" DROP CONSTRAINT IF EXISTS "AuditLog_actorId_fkey";
+ALTER TABLE "Report" DROP CONSTRAINT IF EXISTS "Report_reviewedById_fkey";
+ALTER TABLE "Report" DROP CONSTRAINT IF EXISTS "Report_reporterId_fkey";
+
+DROP TABLE IF EXISTS "AuditLog";
+DROP TABLE IF EXISTS "Report";
+DROP TYPE IF EXISTS "ReportStatus";
+DROP TYPE IF EXISTS "ReportTargetType";
