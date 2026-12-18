@@ -121,6 +121,8 @@ func TestPostCreateMentionEventFlowsThroughOutboxToNotification(t *testing.T) {
 		t.Fatalf("self mention notifications=%d; want zero", selfMentionNotifications)
 	}
 
+	// Advance past timestamp precision and the just-created delivery intents.
+	now = now.Add(time.Second)
 	if n, err := processor.ProcessBatch(ctx, 10); err != nil || n != 2 {
 		t.Fatalf("process notification intents=%d err=%v; want 2,nil", n, err)
 	}
