@@ -330,6 +330,7 @@ type recordingPusher struct {
 	calls    []string
 	tags     []string
 	failNext bool
+	failure  error
 }
 
 func (p *recordingPusher) SendToUser(_ context.Context, userID string, payload push.Payload) error {
@@ -339,6 +340,9 @@ func (p *recordingPusher) SendToUser(_ context.Context, userID string, payload p
 	p.tags = append(p.tags, payload.Tag)
 	if p.failNext {
 		p.failNext = false
+		if p.failure != nil {
+			return p.failure
+		}
 		return errors.New("temporary push failure")
 	}
 	return nil
@@ -493,6 +497,37 @@ func TestPushFailureDoesNotBlockSuccessfulRealtime(t *testing.T) {
 	if len(pusher.calls) != 1 || emitter.calls != 1 {
 		t.Fatalf("push calls=%d realtime calls=%d; want 1 each", len(pusher.calls), emitter.calls)
 	}
+}
+
+func TestCanceledProviderContextIsRetried(t *testing.T) {
+	db := openOutboxTestDB(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := db.Pool.Exec(context.Background(), `INSERT INTO "User" ("id") VALUES ('recipient')`); err != nil {
+		t.Fatal(err)
+	}
+	seedDelivery(t, db, "notification-context", "recipient", "push-context", "notification.push", now)
+	pusher := &recordingPusher{failNext: true, failure: context.Canceled}
+	p := NewProcessor(db, &recordingEmitter{}, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})), pusher)
+	p.SetClock(func() time.Time { return now })
+	if n, err := p.ProcessBatch(context.Background(), 1); err != nil || n != 0 {
+		t.Fatalf("ProcessBatch=%d,%v; want retryable result", n, err)
+	}
+	assertDeliveryState(t, db, "push-context", "PENDING", 1, "")
+}
+
+func TestMissingCheckedEmitterFailsClosedAndRetries(t *testing.T) {
+	db := openOutboxTestDB(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := db.Pool.Exec(context.Background(), `INSERT INTO "User" ("id") VALUES ('recipient')`); err != nil {
+		t.Fatal(err)
+	}
+	seedDelivery(t, db, "notification-no-emitter", "recipient", "rt-no-emitter", "notification.realtime", now)
+	p := NewProcessor(db, nil, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	p.SetClock(func() time.Time { return now })
+	if n, err := p.ProcessBatch(context.Background(), 1); err != nil || n != 0 {
+		t.Fatalf("ProcessBatch=%d,%v; want retry", n, err)
+	}
+	assertDeliveryState(t, db, "rt-no-emitter", "PENDING", 1, "checked notification emitter is unavailable")
 }
 
 func assertDeliveryState(t *testing.T, db *database.DB, id, status string, attempts int, errorFragment string) {
