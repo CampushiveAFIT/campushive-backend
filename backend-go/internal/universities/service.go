@@ -128,19 +128,20 @@ func (s *Service) MyUniversity(ctx context.Context, userID string) (MembershipVi
 		Status             string
 		Role               string
 		VerificationStatus string
+		MatricNumber       *string
 		CreatedAt          time.Time
 		UpdatedAt          time.Time
 	}
 	var u universityRow
 	err := s.db.Pool.QueryRow(ctx, `
-		SELECT um."id", um."status", um."role", um."verificationStatus", um."createdAt", um."updatedAt",
+		SELECT um."id", um."status", um."role", um."verificationStatus", um."matricNumber", um."createdAt", um."updatedAt",
 		       u."id", u."name", u."slug", u."domain", u."description", u."logoUrl", u."isActive", u."createdAt", u."updatedAt"
 		FROM "UniversityMembership" um
 		JOIN "University" u ON u."id" = um."universityId"
 		WHERE um."userId" = $1 AND um."status" = 'ACTIVE'
 		ORDER BY um."updatedAt" DESC
 		LIMIT 1`, userID).Scan(
-		&m.ID, &m.Status, &m.Role, &m.VerificationStatus, &m.CreatedAt, &m.UpdatedAt,
+		&m.ID, &m.Status, &m.Role, &m.VerificationStatus, &m.MatricNumber, &m.CreatedAt, &m.UpdatedAt,
 		&u.ID, &u.Name, &u.Slug, &u.Domain, &u.Description, &u.LogoURL, &u.IsActive, &u.CreatedAt, &u.UpdatedAt,
 	)
 	if err != nil {
@@ -154,13 +155,15 @@ func (s *Service) MyUniversity(ctx context.Context, userID string) (MembershipVi
 	}
 	return MembershipView{
 		ID: m.ID, Status: m.Status, Role: m.Role, VerificationStatus: m.VerificationStatus,
-		University: toView(u), CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt,
+		MatricNumber: m.MatricNumber, University: toView(u), CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt,
 	}, nil
 }
 
 // JoinOrSwitch idempotently joins a university or switches to it from another.
-// Invariant: exactly one ACTIVE membership per user.
-func (s *Service) JoinOrSwitch(ctx context.Context, userID, universityID string) (MembershipView, error) {
+// Invariant: exactly one ACTIVE membership per user. An optional matricNumber may
+// be provided by the student; it is stored privately and only visible to the
+// member or verification personnel.
+func (s *Service) JoinOrSwitch(ctx context.Context, userID, universityID string, matricNumber *string) (MembershipView, error) {
 	if _, err := s.RequireActiveByID(ctx, universityID); err != nil {
 		return MembershipView{}, err
 	}
@@ -188,18 +191,26 @@ func (s *Service) JoinOrSwitch(ctx context.Context, userID, universityID string)
 			return fmt.Errorf("suspend prior memberships: %w", err)
 		}
 		if alreadyExists {
-			// Reactivate existing.
-			if _, err := tx.Exec(ctx, `
-				UPDATE "UniversityMembership" SET "status" = 'ACTIVE', "updatedAt" = $1
-				WHERE "id" = $2`, now, existingID); err != nil {
-				return fmt.Errorf("reactivate membership: %w", err)
+			// Reactivate existing; only refresh matricNumber if provided.
+			if matricNumber != nil {
+				if _, err := tx.Exec(ctx, `
+					UPDATE "UniversityMembership" SET "status" = 'ACTIVE', "matricNumber" = $1, "updatedAt" = $2
+					WHERE "id" = $3`, *matricNumber, now, existingID); err != nil {
+					return fmt.Errorf("reactivate membership: %w", err)
+				}
+			} else {
+				if _, err := tx.Exec(ctx, `
+					UPDATE "UniversityMembership" SET "status" = 'ACTIVE', "updatedAt" = $1
+					WHERE "id" = $2`, now, existingID); err != nil {
+					return fmt.Errorf("reactivate membership: %w", err)
+				}
 			}
 		} else {
 			// Create new.
 			if _, err := tx.Exec(ctx, `
-				INSERT INTO "UniversityMembership" ("id","userId","universityId","status","role","verificationStatus","createdAt","updatedAt")
-				VALUES ($1,$2,$3,'ACTIVE','STUDENT','UNVERIFIED',$4,$4)`,
-				uuid.NewString(), userID, universityID, now); err != nil {
+				INSERT INTO "UniversityMembership" ("id","userId","universityId","status","role","verificationStatus","matricNumber","createdAt","updatedAt")
+				VALUES ($1,$2,$3,'ACTIVE','STUDENT','UNVERIFIED',$4,$5,$5)`,
+				uuid.NewString(), userID, universityID, matricNumber, now); err != nil {
 				return fmt.Errorf("create membership: %w", err)
 			}
 		}
@@ -314,4 +325,148 @@ func (s *Service) ListCommunities(ctx context.Context, slug, viewerID string, pa
 		result.Items[i].MemberCount = memberCount
 	}
 	return result, nil
+}
+
+func (s *Service) isVerificationPersonnel(ctx context.Context, viewerID, universityID string) (bool, error) {
+	var role string
+	var status string
+	err := s.db.Pool.QueryRow(ctx, `
+		SELECT "role", "status" FROM "UniversityMembership"
+		WHERE "userId" = $1 AND "universityId" = $2`,
+		viewerID, universityID).Scan(&role, &status)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("check viewer membership: %w", err)
+	}
+	return status == "ACTIVE" && verificationPersonnelRoles[role], nil
+}
+
+// GetMembershipForViewer returns a membership viewed by viewerID. MatricNumber
+// and VerificationStatus are only populated when viewerID is the member
+// themselves or verification personnel for that university. Verification history
+// is only returned for authorized viewers.
+func (s *Service) GetMembershipForViewer(ctx context.Context, universityID, userID, viewerID string) (MembershipView, []VerificationHistoryEntry, error) {
+	m, err := scanMembership(s.db.Pool.QueryRow(ctx, `
+		SELECT um."id", um."userId", um."universityId", um."status", um."role",
+		       um."verificationStatus", um."matricNumber", um."createdAt", um."updatedAt"
+		FROM "UniversityMembership" um
+		WHERE um."universityId" = $1 AND um."userId" = $2
+		ORDER BY um."updatedAt" DESC
+		LIMIT 1`, universityID, userID))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return MembershipView{}, nil, httpx.NewError(http.StatusNotFound, httpx.CodeNotFound, "Membership not found.")
+		}
+		return MembershipView{}, nil, fmt.Errorf("get membership: %w", err)
+	}
+
+	u, err := s.RequireActiveByID(ctx, m.UniversityID)
+	if err != nil {
+		return MembershipView{}, nil, err
+	}
+
+	authorized := viewerID == userID
+	if !authorized {
+		authorized, err = s.isVerificationPersonnel(ctx, viewerID, universityID)
+		if err != nil {
+			return MembershipView{}, nil, err
+		}
+	}
+
+	view := MembershipView{
+		ID: m.ID, Status: m.Status, Role: m.Role,
+		University: toView(u), CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt,
+	}
+	if authorized {
+		view.VerificationStatus = m.VerificationStatus
+		view.MatricNumber = m.MatricNumber
+	}
+
+	var history []VerificationHistoryEntry
+	if authorized {
+		history, err = s.verificationHistory(ctx, m.ID)
+		if err != nil {
+			return MembershipView{}, nil, err
+		}
+	}
+	return view, history, nil
+}
+
+// UpdateVerification changes a membership's verificationStatus. Only
+// verification personnel for the university may call this. Every change is
+// recorded in the membership-scoped verification history.
+func (s *Service) UpdateVerification(ctx context.Context, universityID, userID, newStatus, actorID string, reason *string) (MembershipView, error) {
+	authorized, err := s.isVerificationPersonnel(ctx, actorID, universityID)
+	if err != nil {
+		return MembershipView{}, err
+	}
+	if !authorized {
+		return MembershipView{}, httpx.Forbidden("Only verification personnel can update verification status.")
+	}
+
+	var membershipID, previous string
+	err = s.db.Pool.QueryRow(ctx, `
+		SELECT um."id", um."verificationStatus"
+		FROM "UniversityMembership" um
+		WHERE um."universityId" = $1 AND um."userId" = $2
+		ORDER BY um."updatedAt" DESC
+		LIMIT 1`, universityID, userID).Scan(&membershipID, &previous)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return MembershipView{}, httpx.NewError(http.StatusNotFound, httpx.CodeNotFound, "Membership not found.")
+		}
+		return MembershipView{}, fmt.Errorf("get membership: %w", err)
+	}
+
+	if previous == newStatus {
+		view, _, err := s.GetMembershipForViewer(ctx, universityID, userID, actorID)
+		return view, err
+	}
+
+	now := s.now()
+	err = s.db.InTx(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
+			UPDATE "UniversityMembership" SET "verificationStatus" = $1, "updatedAt" = $2
+			WHERE "id" = $3`, newStatus, now, membershipID); err != nil {
+			return fmt.Errorf("update verification status: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO "UniversityMembershipVerificationHistory" ("id","membershipId","previousStatus","newStatus","actorId","reason","createdAt")
+			VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+			uuid.NewString(), membershipID, previous, newStatus, actorID, reason, now); err != nil {
+			return fmt.Errorf("record verification history: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return MembershipView{}, err
+	}
+	view, _, err := s.GetMembershipForViewer(ctx, universityID, userID, actorID)
+	return view, err
+}
+
+func (s *Service) verificationHistory(ctx context.Context, membershipID string) ([]VerificationHistoryEntry, error) {
+	rows, err := s.db.Pool.Query(ctx, `
+		SELECT "id","previousStatus","newStatus","actorId","reason","createdAt"
+		FROM "UniversityMembershipVerificationHistory"
+		WHERE "membershipId" = $1
+		ORDER BY "createdAt" DESC`, membershipID)
+	if err != nil {
+		return nil, fmt.Errorf("list verification history: %w", err)
+	}
+	defer rows.Close()
+	var entries []VerificationHistoryEntry
+	for rows.Next() {
+		var e VerificationHistoryEntry
+		if err := rows.Scan(&e.ID, &e.PreviousStatus, &e.NewStatus, &e.ActorID, &e.Reason, &e.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan verification history: %w", err)
+		}
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate verification history: %w", err)
+	}
+	return entries, nil
 }
