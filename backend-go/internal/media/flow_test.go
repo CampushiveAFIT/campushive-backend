@@ -13,11 +13,13 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"campus-hive/backend-go/internal/config"
 	"campus-hive/backend-go/internal/database"
+	"campus-hive/backend-go/internal/httpx"
 	"campus-hive/backend-go/internal/media"
 	"campus-hive/backend-go/internal/testutil"
 	"campus-hive/backend-go/internal/users"
@@ -445,4 +447,81 @@ func (f failingPutStorage) Put(ctx context.Context, key string, reader io.Reader
 		return errors.New("simulated processing storage failure")
 	}
 	return f.Storage.Put(ctx, key, reader, size, contentType)
+}
+
+func TestUploadGrantQuotaSerializesConcurrentRequests(t *testing.T) {
+	env := newMediaEnv(t)
+	ctx := context.Background()
+	owner := createUser(t, env.db)
+
+	type result struct {
+		err error
+	}
+	const attempts = 10
+	results := make(chan result, attempts)
+	var wg sync.WaitGroup
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := env.svc.CreateUpload(ctx, owner, "POST_IMAGE", "image/png", 1, env.server.URL+"/api/v1")
+			results <- result{err: err}
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	created, limited := 0, 0
+	for result := range results {
+		if result.err == nil {
+			created++
+			continue
+		}
+		var apiErr *httpx.APIError
+		if !errors.As(result.err, &apiErr) || apiErr.Status != http.StatusTooManyRequests {
+			t.Fatalf("unexpected grant error: %v", result.err)
+		}
+		limited++
+	}
+	if created != 5 || limited != attempts-5 {
+		t.Fatalf("created=%d limited=%d; want 5 grants and %d quota responses", created, limited, attempts-5)
+	}
+	var pending int
+	if err := env.db.Pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM "MediaAsset"
+		WHERE "ownerId"=$1 AND "status"='PENDING_UPLOAD'`, owner).Scan(&pending); err != nil {
+		t.Fatalf("count pending uploads: %v", err)
+	}
+	if pending != 5 {
+		t.Fatalf("pending uploads = %d, want 5", pending)
+	}
+	if _, err := env.db.Pool.Exec(ctx, `
+		UPDATE "MediaAsset" SET "uploadExpiresAt"=now() - interval '1 second'
+		WHERE "ownerId"=$1 AND "status"='PENDING_UPLOAD'
+		AND "id"=(SELECT "id" FROM "MediaAsset" WHERE "ownerId"=$1 AND "status"='PENDING_UPLOAD' LIMIT 1)`, owner); err != nil {
+		t.Fatalf("expire pending grant: %v", err)
+	}
+	if _, err := env.svc.CreateUpload(ctx, owner, "POST_IMAGE", "image/png", 1, env.server.URL+"/api/v1"); err != nil {
+		t.Fatalf("expired grant should not consume active quota: %v", err)
+	}
+
+	byteLimitedOwner := createUser(t, env.db)
+	videoCfg := env.cfg
+	videoCfg.MaxVideoBytes = 100 * 1024 * 1024
+	videoService := media.NewService(env.db, env.local, videoCfg, testutil.TestLogger(t))
+	for i := 0; i < 2; i++ {
+		if _, err := videoService.CreateUpload(ctx, byteLimitedOwner, "POST_VIDEO", "video/mp4",
+			100*1024*1024, env.server.URL+"/api/v1"); err != nil {
+			t.Fatalf("create byte quota grant %d: %v", i+1, err)
+		}
+	}
+	if _, err := videoService.CreateUpload(ctx, byteLimitedOwner, "POST_VIDEO", "video/mp4",
+		1, env.server.URL+"/api/v1"); err == nil {
+		t.Fatal("grant exceeded the 200 MiB active reservation quota")
+	} else {
+		var apiErr *httpx.APIError
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusTooManyRequests {
+			t.Fatalf("byte quota error = %v, want 429", err)
+		}
+	}
 }

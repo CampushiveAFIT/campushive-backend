@@ -23,6 +23,11 @@ const assetColumns = `"id","ownerId","purpose","status","storageKey","outputKey"
 
 const assetColumnsM = `m."id",m."ownerId",m."purpose",m."status",m."storageKey",m."outputKey",m."thumbnailKey",m."contentType",m."sizeBytes",m."width",m."height",m."durationMs",m."errorCode",m."uploadExpiresAt",m."uploadedAt",m."processingStartedAt",m."processingAttempts",m."readyAt",m."failedAt",m."deletedAt",m."purgeAfter",m."purgedAt",m."createdAt",m."updatedAt"`
 
+const (
+	maxActiveUploadCount = 5
+	maxActiveUploadBytes = 200 * 1024 * 1024
+)
+
 type Asset struct {
 	ID                  string
 	OwnerID             string
@@ -169,9 +174,6 @@ func (s *Service) CreateUpload(ctx context.Context, ownerID, purposeInput, conte
 	if s.storage == nil {
 		return GrantView{}, httpx.Internal(errors.New("media storage is not configured"))
 	}
-	if err := s.requireActiveOwner(ctx, ownerID); err != nil {
-		return GrantView{}, err
-	}
 	purpose, contentType, maxBytes, err := validateUploadRequest(purposeInput, contentType, sizeBytes, s.cfg)
 	if err != nil {
 		return GrantView{}, httpx.ValidationMessage(err.Error())
@@ -183,26 +185,56 @@ func (s *Service) CreateUpload(ctx context.Context, ownerID, purposeInput, conte
 	assetID := uuid.NewString()
 	now := s.now()
 	expiresAt := now.Add(time.Duration(s.cfg.UploadTTLSec) * time.Second)
-	if _, err := s.db.Pool.Exec(ctx, `
-		INSERT INTO "MediaAsset" ("id","ownerId","purpose","status","storageKey","contentType","sizeBytes","uploadExpiresAt","createdAt","updatedAt")
-		VALUES ($1,$2,$3,'PENDING_UPLOAD',$4,$5,$6,$7,$8,$8)`,
-		assetID, ownerID, purpose, key, contentType, sizeBytes, expiresAt, now); err != nil {
-		return GrantView{}, fmt.Errorf("create media upload: %w", err)
-	}
 	uploadLimit := sizeBytes
 	if uploadLimit > maxBytes {
 		uploadLimit = maxBytes
 	}
-	grant, err := s.storage.PresignPut(ctx, PresignPutRequest{
-		Key:         key,
-		ContentType: contentType,
-		MaxBytes:    uploadLimit,
-		ExpiresAt:   expiresAt,
-		BaseURL:     baseURL,
+	var grant UploadGrant
+	err = s.db.InTx(ctx, func(tx pgx.Tx) error {
+		var active bool
+		err := tx.QueryRow(ctx, `SELECT "isActive" FROM "User" WHERE "id" = $1 FOR UPDATE`, ownerID).Scan(&active)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && !active) {
+			return httpx.Forbidden("Account is not active.")
+		}
+		if err != nil {
+			return fmt.Errorf("check active account for upload: %w", err)
+		}
+
+		var activeCount int
+		var activeBytes int64
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(*), COALESCE(SUM("sizeBytes"), 0)
+			FROM "MediaAsset"
+			WHERE "ownerId" = $1
+			  AND ("status" = 'PROCESSING' OR ("status" = 'PENDING_UPLOAD' AND "uploadExpiresAt" > $2))`,
+			ownerID, now).
+			Scan(&activeCount, &activeBytes); err != nil {
+			return fmt.Errorf("check active upload quota: %w", err)
+		}
+		if activeCount >= maxActiveUploadCount || activeBytes > maxActiveUploadBytes-sizeBytes {
+			return httpx.TooManyRequests("Too many active uploads. Please wait for existing uploads to finish.")
+		}
+
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO "MediaAsset" ("id","ownerId","purpose","status","storageKey","contentType","sizeBytes","uploadExpiresAt","createdAt","updatedAt")
+			VALUES ($1,$2,$3,'PENDING_UPLOAD',$4,$5,$6,$7,$8,$8)`,
+			assetID, ownerID, purpose, key, contentType, sizeBytes, expiresAt, now); err != nil {
+			return fmt.Errorf("create media upload: %w", err)
+		}
+		grant, err = s.storage.PresignPut(ctx, PresignPutRequest{
+			Key:         key,
+			ContentType: contentType,
+			MaxBytes:    uploadLimit,
+			ExpiresAt:   expiresAt,
+			BaseURL:     baseURL,
+		})
+		if err != nil {
+			return fmt.Errorf("presign media upload: %w", err)
+		}
+		return nil
 	})
 	if err != nil {
-		_, _ = s.db.Pool.Exec(context.Background(), `DELETE FROM "MediaAsset" WHERE "id" = $1`, assetID)
-		return GrantView{}, fmt.Errorf("presign media upload: %w", err)
+		return GrantView{}, err
 	}
 	writeMediaAudit(ctx, s.db, ownerID, "MEDIA_UPLOAD_GRANTED", assetID, map[string]any{
 		"purpose": purpose, "contentType": contentType, "sizeBytes": sizeBytes,

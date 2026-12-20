@@ -114,6 +114,10 @@ Security and lifecycle model:
   presence/size, magic bytes/content type consistency, pixel/dimension limits,
   and animated image rejection. Invalid uploads are marked `FAILED` and their
   objects are deleted.
+- Each account may hold at most five active pending/processing uploads and
+  200 MiB of reserved active upload data. Expired pending grants are excluded;
+  concurrent grant creation is serialized against the account row to prevent
+  racing around those limits.
 - Images are decoded with pixel caps, metadata/EXIF stripped, and re-encoded as
   bounded JPEG outputs plus thumbnails. Videos retain their uploaded format
   (MP4/MOV metadata is parsed when available); there is no transcoding.
