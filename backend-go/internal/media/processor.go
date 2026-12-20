@@ -103,6 +103,40 @@ func (p *Processor) deleteAssetObjects(ctx context.Context, asset Asset) {
 	}
 }
 
+func (p *Processor) deleteDerivedObjects(ctx context.Context, asset Asset) {
+	keys := []string{assetOutputKey(asset.ID), assetThumbKey(asset.ID)}
+	if asset.OutputKey != nil {
+		keys = append(keys, *asset.OutputKey)
+	}
+	if asset.ThumbnailKey != nil {
+		keys = append(keys, *asset.ThumbnailKey)
+	}
+	seen := map[string]bool{}
+	for _, key := range keys {
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		if err := p.storage.Delete(ctx, key); err != nil && !errors.Is(err, ErrObjectNotFound) {
+			p.logger.Warn("failed to delete derived media object", "mediaId", asset.ID, "error", err.Error())
+		}
+	}
+}
+
+func (p *Processor) purgeUploadObject(ctx context.Context, asset Asset) error {
+	err := p.storage.Delete(ctx, asset.StorageKey)
+	if err != nil && !errors.Is(err, ErrObjectNotFound) {
+		return fmt.Errorf("delete upload object %s: %w", asset.ID, err)
+	}
+	if _, err := p.db.Pool.Exec(ctx, `
+		UPDATE "MediaAsset"
+		SET "uploadObjectDeletedAt"=$2, "updatedAt"=$2
+		WHERE "id"=$1 AND "uploadObjectDeletedAt" IS NULL`, asset.ID, p.now()); err != nil {
+		return fmt.Errorf("mark upload object deleted %s: %w", asset.ID, err)
+	}
+	return nil
+}
+
 func (p *Processor) ProcessNext(ctx context.Context) (bool, error) {
 	if p.storage == nil {
 		return false, errors.New("media storage is not configured")
@@ -144,7 +178,7 @@ func (p *Processor) ProcessNext(ctx context.Context) (bool, error) {
 			return true, fmt.Errorf("mark media processing failed: %w", failErr)
 		}
 		writeMediaAudit(ctx, p.db, asset.OwnerID, "MEDIA_PROCESSING_FAILED", asset.ID, map[string]any{"purpose": asset.Purpose}, p.logger)
-		p.deleteAssetObjects(context.Background(), asset)
+		p.deleteDerivedObjects(context.Background(), asset)
 		return true, nil
 	}
 	return true, nil
@@ -265,11 +299,6 @@ func (p *Processor) finalizeAsset(ctx context.Context, asset Asset, now time.Tim
 		"purpose": finalized.Purpose, "contentType": contentType,
 	}, p.logger)
 	_ = finalized
-	if asset.StorageKey != outputKey {
-		if err := p.storage.Delete(ctx, asset.StorageKey); err != nil {
-			p.logger.Warn("failed to delete original media object", "mediaId", asset.ID, "error", err.Error())
-		}
-	}
 	return nil
 }
 
@@ -296,7 +325,10 @@ func (p *Processor) Sweep(ctx context.Context) error {
 			}
 			expiredRows.Close()
 			for _, asset := range expired {
-				p.deleteAssetObjects(ctx, asset)
+				p.deleteDerivedObjects(ctx, asset)
+				if err := p.purgeUploadObject(ctx, asset); err != nil {
+					problems = append(problems, err)
+				}
 			}
 		}
 		staleBefore := now.Add(-5 * time.Minute)
@@ -315,9 +347,36 @@ func (p *Processor) Sweep(ctx context.Context) error {
 					problems = append(problems, scanErr)
 					break
 				}
-				p.deleteAssetObjects(ctx, asset)
+				p.deleteDerivedObjects(ctx, asset)
 			}
 			staleRows.Close()
+		}
+		sourceRows, sourceErr := p.db.Pool.Query(ctx, `
+			SELECT `+assetColumns+` FROM "MediaAsset"
+			WHERE "uploadExpiresAt" <= $1 AND "uploadObjectDeletedAt" IS NULL
+			  AND "status" <> 'PROCESSING'
+			ORDER BY "uploadExpiresAt" ASC LIMIT 100`, now)
+		if sourceErr != nil {
+			problems = append(problems, fmt.Errorf("list expired upload objects: %w", sourceErr))
+		} else {
+			var assets []Asset
+			for sourceRows.Next() {
+				asset, scanErr := scanAsset(sourceRows)
+				if scanErr != nil {
+					problems = append(problems, scanErr)
+					break
+				}
+				assets = append(assets, asset)
+			}
+			if err := sourceRows.Err(); err != nil {
+				problems = append(problems, fmt.Errorf("iterate expired upload objects: %w", err))
+			}
+			sourceRows.Close()
+			for _, asset := range assets {
+				if err := p.purgeUploadObject(ctx, asset); err != nil {
+					problems = append(problems, err)
+				}
+			}
 		}
 		rows, err := p.db.Pool.Query(ctx, `
 			SELECT `+assetColumns+` FROM "MediaAsset"

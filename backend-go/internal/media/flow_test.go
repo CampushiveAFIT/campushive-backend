@@ -218,8 +218,44 @@ func TestLocalMediaLifecycleOwnershipAndCleanup(t *testing.T) {
 	if err := env.db.Pool.QueryRow(ctx, `SELECT "storageKey" FROM "MediaAsset" WHERE "id"=$1`, view.ID).Scan(&originalKey); err != nil {
 		t.Fatalf("load original key: %v", err)
 	}
+	if _, err := env.local.Stat(ctx, originalKey); err != nil {
+		t.Fatalf("original object should be retained until upload grant expiry, err=%v", err)
+	}
+	var uploadExpiresAt time.Time
+	if err := env.db.Pool.QueryRow(ctx, `SELECT "uploadExpiresAt" FROM "MediaAsset" WHERE "id"=$1`, view.ID).Scan(&uploadExpiresAt); err != nil {
+		t.Fatalf("load upload grant expiry: %v", err)
+	}
+	replayGrant, err := env.local.PresignPut(ctx, media.PresignPutRequest{
+		Key: originalKey, ContentType: "image/png", MaxBytes: view.SizeBytes, ExpiresAt: uploadExpiresAt,
+		BaseURL: env.server.URL + "/api/v1",
+	})
+	if err != nil {
+		t.Fatalf("create replay test grant: %v", err)
+	}
+	replayRequest, err := http.NewRequest(http.MethodPut, replayGrant.URL, bytes.NewReader(imageBytes(t, 80, 40)))
+	if err != nil {
+		t.Fatalf("create replay request: %v", err)
+	}
+	replayRequest.Header.Set("Content-Type", "image/png")
+	replayResponse, err := http.DefaultClient.Do(replayRequest)
+	if err != nil {
+		t.Fatalf("replay completed upload grant: %v", err)
+	}
+	_ = replayResponse.Body.Close()
+	if replayResponse.StatusCode != http.StatusConflict {
+		t.Fatalf("replay completed upload grant status = %d, want 409", replayResponse.StatusCode)
+	}
+
+	if _, err := env.db.Pool.Exec(ctx, `
+		UPDATE "MediaAsset" SET "uploadExpiresAt"=now() - interval '1 second' WHERE "id"=$1`, view.ID); err != nil {
+		t.Fatalf("expire upload grant for cleanup test: %v", err)
+	}
+	processor := media.NewProcessor(env.db, env.local, env.cfg, testutil.TestLogger(t))
+	if err := processor.Sweep(ctx); err != nil {
+		t.Fatalf("sweep expired source object: %v", err)
+	}
 	if _, err := env.local.Stat(ctx, originalKey); !errors.Is(err, media.ErrObjectNotFound) {
-		t.Fatalf("original object should be removed after processing, err=%v", err)
+		t.Fatalf("original object should be removed after grant expiry, err=%v", err)
 	}
 	actions := auditActions(t, env.db, view.ID)
 	for _, action := range []string{"MEDIA_UPLOAD_GRANTED", "MEDIA_UPLOAD_COMPLETED", "MEDIA_PROCESSED"} {
@@ -279,7 +315,7 @@ func TestLocalMediaLifecycleOwnershipAndCleanup(t *testing.T) {
 	if _, err := env.local.Stat(ctx, outputKey); err != nil {
 		t.Fatalf("old output should remain until purge sweep: %v", err)
 	}
-	processor := media.NewProcessor(env.db, env.local, env.cfg, testutil.TestLogger(t))
+	processor = media.NewProcessor(env.db, env.local, env.cfg, testutil.TestLogger(t))
 	if err := processor.Sweep(ctx); err != nil {
 		t.Fatalf("Sweep: %v", err)
 	}

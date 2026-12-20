@@ -56,6 +56,12 @@ func newFakeS3(t *testing.T, bucket string) (*fakeS3, *httptest.Server) {
 		defer fake.mu.Unlock()
 		switch r.Method {
 		case http.MethodPut:
+			if r.Header.Get("If-None-Match") == "*" {
+				if _, exists := fake.objects[key]; exists {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
 				http.Error(w, "read body", http.StatusBadRequest)
@@ -140,6 +146,9 @@ func TestS3AdapterPresignStatOpenPutDelete(t *testing.T) {
 	if !strings.Contains(parsedGrant.Query().Get("X-Amz-SignedHeaders"), "content-length") {
 		t.Fatalf("presigned headers do not bind the content length: %s", parsedGrant.Query().Get("X-Amz-SignedHeaders"))
 	}
+	if !strings.Contains(parsedGrant.Query().Get("X-Amz-SignedHeaders"), "if-none-match") {
+		t.Fatalf("presigned headers do not prevent overwrites: %s", parsedGrant.Query().Get("X-Amz-SignedHeaders"))
+	}
 	request, err := http.NewRequest(http.MethodPut, grant.URL, bytes.NewReader(payload))
 	if err != nil {
 		t.Fatalf("new PUT request: %v", err)
@@ -155,6 +164,21 @@ func TestS3AdapterPresignStatOpenPutDelete(t *testing.T) {
 	_ = response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("presigned PUT status = %d", response.StatusCode)
+	}
+	replay, err := http.NewRequest(http.MethodPut, grant.URL, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("new replay PUT request: %v", err)
+	}
+	for name, value := range grant.Headers {
+		replay.Header.Set(name, value)
+	}
+	replayResponse, err := http.DefaultClient.Do(replay)
+	if err != nil {
+		t.Fatalf("replay presigned PUT: %v", err)
+	}
+	_ = replayResponse.Body.Close()
+	if replayResponse.StatusCode != http.StatusPreconditionFailed {
+		t.Fatalf("replay PUT status = %d, want 412", replayResponse.StatusCode)
 	}
 
 	stat, err := storage.Stat(ctx, key)

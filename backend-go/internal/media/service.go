@@ -19,9 +19,9 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const assetColumns = `"id","ownerId","purpose","status","storageKey","outputKey","thumbnailKey","contentType","sizeBytes","width","height","durationMs","errorCode","uploadExpiresAt","uploadedAt","processingStartedAt","processingAttempts","readyAt","failedAt","deletedAt","purgeAfter","purgedAt","createdAt","updatedAt"`
+const assetColumns = `"id","ownerId","purpose","status","storageKey","outputKey","thumbnailKey","contentType","sizeBytes","width","height","durationMs","errorCode","uploadExpiresAt","uploadedAt","processingStartedAt","processingAttempts","readyAt","failedAt","deletedAt","purgeAfter","purgedAt","createdAt","updatedAt","uploadObjectDeletedAt"`
 
-const assetColumnsM = `m."id",m."ownerId",m."purpose",m."status",m."storageKey",m."outputKey",m."thumbnailKey",m."contentType",m."sizeBytes",m."width",m."height",m."durationMs",m."errorCode",m."uploadExpiresAt",m."uploadedAt",m."processingStartedAt",m."processingAttempts",m."readyAt",m."failedAt",m."deletedAt",m."purgeAfter",m."purgedAt",m."createdAt",m."updatedAt"`
+const assetColumnsM = `m."id",m."ownerId",m."purpose",m."status",m."storageKey",m."outputKey",m."thumbnailKey",m."contentType",m."sizeBytes",m."width",m."height",m."durationMs",m."errorCode",m."uploadExpiresAt",m."uploadedAt",m."processingStartedAt",m."processingAttempts",m."readyAt",m."failedAt",m."deletedAt",m."purgeAfter",m."purgedAt",m."createdAt",m."updatedAt",m."uploadObjectDeletedAt"`
 
 const (
 	maxActiveUploadCount = 5
@@ -29,30 +29,31 @@ const (
 )
 
 type Asset struct {
-	ID                  string
-	OwnerID             string
-	Purpose             string
-	Status              string
-	StorageKey          string
-	OutputKey           *string
-	ThumbnailKey        *string
-	ContentType         *string
-	SizeBytes           int64
-	Width               *int
-	Height              *int
-	DurationMs          *int
-	ErrorCode           *string
-	UploadExpiresAt     time.Time
-	UploadedAt          *time.Time
-	ProcessingStartedAt *time.Time
-	ProcessingAttempts  int
-	ReadyAt             *time.Time
-	FailedAt            *time.Time
-	DeletedAt           *time.Time
-	PurgeAfter          *time.Time
-	PurgedAt            *time.Time
-	CreatedAt           time.Time
-	UpdatedAt           time.Time
+	ID                    string
+	OwnerID               string
+	Purpose               string
+	Status                string
+	StorageKey            string
+	OutputKey             *string
+	ThumbnailKey          *string
+	ContentType           *string
+	SizeBytes             int64
+	Width                 *int
+	Height                *int
+	DurationMs            *int
+	ErrorCode             *string
+	UploadExpiresAt       time.Time
+	UploadedAt            *time.Time
+	ProcessingStartedAt   *time.Time
+	ProcessingAttempts    int
+	ReadyAt               *time.Time
+	FailedAt              *time.Time
+	DeletedAt             *time.Time
+	PurgeAfter            *time.Time
+	PurgedAt              *time.Time
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
+	UploadObjectDeletedAt *time.Time
 }
 
 type GrantView struct {
@@ -142,6 +143,7 @@ func scanAsset(row interface{ Scan(...any) error }) (Asset, error) {
 		&a.ContentType, &a.SizeBytes, &a.Width, &a.Height, &a.DurationMs, &a.ErrorCode,
 		&a.UploadExpiresAt, &a.UploadedAt, &a.ProcessingStartedAt, &a.ProcessingAttempts,
 		&a.ReadyAt, &a.FailedAt, &a.DeletedAt, &a.PurgeAfter, &a.PurgedAt, &a.CreatedAt, &a.UpdatedAt,
+		&a.UploadObjectDeletedAt,
 	)
 	return a, err
 }
@@ -203,10 +205,15 @@ func (s *Service) CreateUpload(ctx context.Context, ownerID, purposeInput, conte
 		var activeCount int
 		var activeBytes int64
 		if err := tx.QueryRow(ctx, `
-			SELECT COUNT(*), COALESCE(SUM("sizeBytes"), 0)
+			SELECT COUNT(*) FILTER (
+				WHERE "status" = 'PROCESSING' OR
+				      ("status" = 'PENDING_UPLOAD' AND "uploadExpiresAt" > $2)
+			), COALESCE(SUM("sizeBytes") FILTER (
+				WHERE "status" = 'PROCESSING' OR "uploadObjectDeletedAt" IS NULL
+			), 0)
 			FROM "MediaAsset"
 			WHERE "ownerId" = $1
-			  AND ("status" = 'PROCESSING' OR ("status" = 'PENDING_UPLOAD' AND "uploadExpiresAt" > $2))`,
+			`,
 			ownerID, now).
 			Scan(&activeCount, &activeBytes); err != nil {
 			return fmt.Errorf("check active upload quota: %w", err)
@@ -336,7 +343,6 @@ func (s *Service) CompleteUpload(ctx context.Context, ownerID, uploadID string) 
 		_, _ = s.db.Pool.Exec(ctx, `
 			UPDATE "MediaAsset" SET "status"='FAILED', "errorCode"=$2, "failedAt"=$3, "updatedAt"=$3
 			WHERE "id"=$1 AND "status"='PENDING_UPLOAD'`, asset.ID, errorCode, now)
-		_ = s.storage.Delete(context.Background(), asset.StorageKey)
 		writeMediaAudit(ctx, s.db, ownerID, "MEDIA_UPLOAD_REJECTED", asset.ID, map[string]any{"purpose": asset.Purpose}, s.logger)
 		return UploadView{}, httpx.ValidationMessage(validationErr.Error())
 	}
@@ -409,7 +415,7 @@ func (s *Service) DeleteUpload(ctx context.Context, ownerID, uploadID string) (U
 	now := s.now()
 	updated, err := scanAsset(s.db.Pool.QueryRow(ctx, `
 		UPDATE "MediaAsset" SET "status"='DELETED', "deletedAt"=COALESCE("deletedAt",$2),
-		    "purgeAfter"=COALESCE("purgeAfter",$3), "updatedAt"=$2
+		    "purgeAfter"=GREATEST(COALESCE("purgeAfter",$3), "uploadExpiresAt"), "updatedAt"=$2
 		WHERE "id"=$1 AND "ownerId"=$4 AND "status" <> 'DELETED'
 		RETURNING `+assetColumns,
 		asset.ID, now, now.Add(time.Duration(s.cfg.CleanupRetentionSec)*time.Second), ownerID))
@@ -510,7 +516,7 @@ func ScheduleDeleteTx(ctx context.Context, tx pgx.Tx, assetID string, now time.T
 	purgeAfter := now.Add(retention)
 	_, err := tx.Exec(ctx, `
 		UPDATE "MediaAsset"
-		SET "status"='DELETED', "deletedAt"=COALESCE("deletedAt",$2), "purgeAfter"=COALESCE("purgeAfter",$3), "updatedAt"=$2
+		SET "status"='DELETED', "deletedAt"=COALESCE("deletedAt",$2), "purgeAfter"=GREATEST(COALESCE("purgeAfter",$3), "uploadExpiresAt"), "updatedAt"=$2
 		WHERE "id"=$1 AND "status" <> 'DELETED'`, assetID, now, purgeAfter)
 	if err != nil {
 		return fmt.Errorf("schedule media deletion: %w", err)

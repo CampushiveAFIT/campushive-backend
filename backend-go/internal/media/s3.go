@@ -71,14 +71,18 @@ func (s *S3) PresignPut(ctx context.Context, req PresignPutRequest) (UploadGrant
 	headers := http.Header{}
 	headers.Set("Content-Type", req.ContentType)
 	headers.Set("Content-Length", strconv.FormatInt(req.MaxBytes, 10))
+	headers.Set("If-None-Match", "*")
 	signed, err := s.client.PresignHeader(ctx, http.MethodPut, s.bucket, req.Key, expires, nil, headers)
 	if err != nil {
 		return UploadGrant{}, fmt.Errorf("presign S3 upload: %w", err)
 	}
 	return UploadGrant{
-		URL:       signed.String(),
-		Method:    http.MethodPut,
-		Headers:   map[string]string{"Content-Type": req.ContentType},
+		URL:    signed.String(),
+		Method: http.MethodPut,
+		Headers: map[string]string{
+			"Content-Type":  req.ContentType,
+			"If-None-Match": "*",
+		},
 		ExpiresAt: req.ExpiresAt,
 	}, nil
 }

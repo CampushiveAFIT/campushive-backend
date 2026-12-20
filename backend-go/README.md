@@ -109,16 +109,22 @@ Security and lifecycle model:
 - Upload keys are random, validated, and never client-chosen. Local upload URLs
   are short-lived HMAC-signed grants bound to key, content type, byte limit and
   expiry; S3 grants are presigned PUT URLs bound to the declared content length
-  and type. Clients must upload the original file/blob with the exact declared
-  byte size. Re-uploading an existing object is rejected by the local driver.
+  and type, with `If-None-Match: *` to reject overwrites. Clients must send all
+  returned grant headers and upload the original file/blob with the exact
+  declared byte size. S3 bucket CORS must allow `Content-Type` and
+  `If-None-Match`.
 - Completion verifies ownership, active account state, expiry, actual object
   presence/size, magic bytes/content type consistency, pixel/dimension limits,
-  and animated image rejection. Invalid uploads are marked `FAILED` and their
-  objects are deleted.
-- Each account may hold at most five active pending/processing uploads and
-  200 MiB of reserved active upload data. Expired pending grants are excluded;
+  and animated image rejection. Invalid uploads are marked `FAILED`; the private
+  source object remains until its upload grant expires, then the cleanup sweep
+  removes it.
+- Each account may hold at most five active uploads and 200 MiB of reserved
+  active upload data. Expired pending grants are excluded;
   concurrent grant creation is serialized against the account row to prevent
   racing around those limits.
+- Processed source objects remain private until their upload grants expire.
+  This prevents a still-valid grant from recreating an orphaned object after
+  processing; the bounded cleanup sweep removes expired source objects.
 - Images are decoded with pixel caps, metadata/EXIF stripped, and re-encoded as
   bounded JPEG outputs plus thumbnails. Videos retain their uploaded format
   (MP4/MOV metadata is parsed when available); there is no transcoding.
