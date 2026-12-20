@@ -341,9 +341,12 @@ func DecorateMedia(ctx context.Context, db *database.DB, items []PostView, confi
 	return nil
 }
 
-func decorateWithTagsAndMedia(ctx context.Context, db *database.DB, items []PostView, configs ...MediaURLConfig) error {
+func decorateWithTagsAndMedia(ctx context.Context, db *database.DB, vctx ViewerContext, items []PostView, configs ...MediaURLConfig) error {
 	if err := DecorateTags(ctx, db, items); err != nil {
 		return err
 	}
-	return DecorateMedia(ctx, db, items, configs...)
+	if err := DecorateMedia(ctx, db, items, configs...); err != nil {
+		return err
+	}
+	return DecorateShares(ctx, db, vctx, items, configs...)
 }

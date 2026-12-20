@@ -420,6 +420,20 @@ func documentUniversityPaths(document *openapi.Document) {
 		Summary: "Remove a bookmark (idempotent)", Tags: []string{"posts"}, Security: bearer,
 		Responses: map[string]any{"200": jsonResponse("{bookmarked: false}.")},
 	})
+	addDocumentedPath(document, "/posts/{id}/share", "post", openapi.Operation{
+		Summary:     "Share a post",
+		Description: "Creates a university-scoped share (caption via optional content) referencing the original via sharedPostId; increments the original's shareCount; emits post.created. Shares of shares are rejected; requires ACTIVE membership in the original's university. PostView gains shareCount/sharedPostId/sharedPost (nested original rendered only when viewable).",
+		Tags:        []string{"posts"}, Security: bearer,
+		RequestBody: map[string]any{
+			"content": map[string]any{"type": "string", "maxLength": 5000},
+		},
+		Responses: map[string]any{
+			"201": jsonResponse("The share PostView with sharedPost hydrated."),
+			"400": errorResponse("Share of share, or invalid content."),
+			"403": errorResponse("No ACTIVE membership in the original's university."),
+			"404": errorResponse("Post not found/invisible."),
+		},
+	})
 	addDocumentedPath(document, "/users/me/bookmarks", "get", openapi.Operation{
 		Summary: "List the viewer's bookmarked posts (newest bookmark first)", Tags: []string{"posts"}, Security: bearer,
 		Responses: map[string]any{"200": jsonResponse("Paginated posts with bookmarkedByMe=true."), "401": errorResponse("Unauthorized.")},

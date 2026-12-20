@@ -315,7 +315,7 @@ func (s *Service) Create(ctx context.Context, authorID string, req CreatePostReq
 		return PostView{}, err
 	}
 	views := []PostView{toPostView(created, false, false, vctx)}
-	if err := decorateWithTagsAndMedia(ctx, s.db, views, s.mediaURLConfig()); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, s.db, vctx, views, s.mediaURLConfig()); err != nil {
 		return PostView{}, err
 	}
 	return views[0], nil
@@ -393,7 +393,7 @@ func (s *Service) Detail(ctx context.Context, viewerID, postID string) (PostView
 		return PostView{}, err
 	}
 	views := []PostView{toPostView(p, liked, bookmarked, vctx)}
-	if err := decorateWithTagsAndMedia(ctx, s.db, views, s.mediaURLConfig()); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, s.db, vctx, views, s.mediaURLConfig()); err != nil {
 		return PostView{}, err
 	}
 	return views[0], nil
@@ -434,7 +434,7 @@ func (s *Service) Update(ctx context.Context, viewerID, postID string, req Updat
 			return PostView{}, err
 		}
 		views := []PostView{toPostView(p, liked, bookmarked, vctx)}
-		if err := decorateWithTagsAndMedia(ctx, s.db, views, s.mediaURLConfig()); err != nil {
+		if err := decorateWithTagsAndMedia(ctx, s.db, vctx, views, s.mediaURLConfig()); err != nil {
 			return PostView{}, err
 		}
 		return views[0], nil
@@ -492,7 +492,7 @@ func (s *Service) Update(ctx context.Context, viewerID, postID string, req Updat
 		return PostView{}, err
 	}
 	views := []PostView{toPostView(updated, liked, bookmarked, vctx)}
-	if err := decorateWithTagsAndMedia(ctx, s.db, views, s.mediaURLConfig()); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, s.db, vctx, views, s.mediaURLConfig()); err != nil {
 		return PostView{}, err
 	}
 	return views[0], nil
@@ -537,6 +537,17 @@ func (s *Service) Remove(ctx context.Context, viewerID, postID string) (map[stri
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM "PostMedia" WHERE "postId" = $1`, postID); err != nil {
 			return fmt.Errorf("delete post media: %w", err)
+		}
+		if p.SharedPostID != nil {
+			if _, err := tx.Exec(ctx,
+				`UPDATE "Post" SET "shareCount" = GREATEST("shareCount" - 1, 0) WHERE "id" = $1`,
+				*p.SharedPostID); err != nil {
+				return fmt.Errorf("decrement share count: %w", err)
+			}
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE "Post" SET "sharedPostId" = NULL WHERE "sharedPostId" = $1`, postID); err != nil {
+			return fmt.Errorf("detach shares of deleted post: %w", err)
 		}
 		return nil
 	}); err != nil {
@@ -678,7 +689,7 @@ func (s *Service) pagedPosts(ctx context.Context, viewerID string, vctx ViewerCo
 	for _, p := range paged.Items {
 		items = append(items, toPostView(p, liked[p.ID], bookmarked[p.ID], vctx))
 	}
-	if err := decorateWithTagsAndMedia(ctx, s.db, items, s.mediaURLConfig()); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, s.db, vctx, items, s.mediaURLConfig()); err != nil {
 		return httpx.PageResult[PostView]{}, err
 	}
 	return httpx.PageResult[PostView]{Items: items, NextCursor: paged.NextCursor}, nil
@@ -733,7 +744,7 @@ func (s *Service) pagedPostsOwn(ctx context.Context, authorID string, vctx Viewe
 	for _, p := range paged.Items {
 		items = append(items, toPostView(p, liked[p.ID], bookmarked[p.ID], vctx))
 	}
-	if err := decorateWithTagsAndMedia(ctx, s.db, items, s.mediaURLConfig()); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, s.db, vctx, items, s.mediaURLConfig()); err != nil {
 		return httpx.PageResult[PostView]{}, err
 	}
 	return httpx.PageResult[PostView]{Items: items, NextCursor: paged.NextCursor}, nil
@@ -1202,7 +1213,7 @@ func SearchVisiblePosts(ctx context.Context, db *database.DB, vctx ViewerContext
 	for _, p := range matched {
 		out = append(out, toPostView(p, liked[p.ID], bookmarked[p.ID], vctx))
 	}
-	if err := decorateWithTagsAndMedia(ctx, db, out, mediaConfigs...); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, db, vctx, out, mediaConfigs...); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -1342,6 +1353,7 @@ func (s *Service) ListBookmarks(ctx context.Context, viewerID string, page httpx
 		err := rows.Scan(
 			&br.post.ID, &br.post.AuthorID, &br.post.UniversityID, &br.post.CommunityID, &br.post.Content,
 			&br.post.Visibility, &br.post.LikeCount, &br.post.CommentCount, &br.post.DeletedAt, &br.post.CreatedAt, &br.post.UpdatedAt,
+			&br.post.SharedPostID, &br.post.ShareCount,
 			&br.post.AuthorDisplayName, &br.post.AuthorAvatarURL,
 			&br.post.EventID, &br.post.EventOrganizerID, &br.post.EventUniversityID, &br.post.EventCommunityID, &br.post.EventTitle,
 			&br.post.EventStartsAt, &br.post.EventEndsAt, &br.post.EventLocation, &br.post.EventStatus, &br.post.EventVisibility,
@@ -1385,7 +1397,7 @@ func (s *Service) ListBookmarks(ctx context.Context, viewerID string, page httpx
 		}
 		items = append(items, toPostView(p, liked[p.ID], true, vctx))
 	}
-	if err := decorateWithTagsAndMedia(ctx, s.db, items, s.mediaURLConfig()); err != nil {
+	if err := decorateWithTagsAndMedia(ctx, s.db, vctx, items, s.mediaURLConfig()); err != nil {
 		return httpx.PageResult[PostView]{}, err
 	}
 

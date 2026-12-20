@@ -468,6 +468,9 @@ func (s *Service) assemble(
 		if err := posts.DecorateMedia(ctx, s.db, views); err != nil {
 			return FeedPage{}, err
 		}
+		if err := posts.DecorateShares(ctx, s.db, vctx, views); err != nil {
+			return FeedPage{}, err
+		}
 		for i, p := range postPtrs {
 			*p = views[i]
 		}

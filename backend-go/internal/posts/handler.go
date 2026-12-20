@@ -33,6 +33,7 @@ func (h *Handler) Register(posts, comments, users, universities, communities, ha
 	posts.Delete("/{id}/like", h.unlike)
 	posts.Post("/{id}/bookmark", h.bookmark)
 	posts.Delete("/{id}/bookmark", h.unbookmark)
+	posts.Post("/{id}/share", h.share)
 	posts.Post("/{id}/comments", h.createComment)
 	posts.Get("/{id}/comments", h.listComments)
 
@@ -249,6 +250,33 @@ func (h *Handler) unbookmark(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) share(w http.ResponseWriter, r *http.Request) {
+	id, ok := requireUUID(w, r, "id")
+	if !ok {
+		return
+	}
+	body, err := httpx.DecodeBody(r, "content")
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	content := body.String("content").Transform(validate.Trim)
+	var errs validate.Errors
+	errs.Whitelist(body.Unknown())
+	errs.TextOnlyMax(content, 5000)
+	if err := errs.Err(); err != nil {
+		httpx.WriteError(w, httpx.ValidationError(errs))
+		return
+	}
+	viewerID := identity.PrincipalFromRequest(r).Subject
+	view, err := h.service.Share(r.Context(), viewerID, id, SharePostRequest{Content: content.Value()})
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, view)
 }
 
 func (h *Handler) listBookmarks(w http.ResponseWriter, r *http.Request) {

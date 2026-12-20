@@ -2064,6 +2064,209 @@ func TestCommentHashtags_ExcludedFromTrendingButSearchable(t *testing.T) {
 	}
 }
 
+// ─── Shares ──────────────────────────────────────────────────────────────────
+
+func TestShare_CreatesShareAndHydratesOriginal(t *testing.T) {
+	h, token, _ := setupMember(t, "shareok")
+	status, body := h.createPost(token, `{"content":"original caption","visibility":"UNIVERSITY"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	originalID := h.postData(t, body)["id"].(string)
+
+	status, body = h.request(http.MethodPost, "/posts/"+originalID+"/share",
+		`{"content":"check this out"}`, token)
+	if status != http.StatusCreated {
+		t.Fatalf("share = %d: %s", status, body)
+	}
+	share := h.postData(t, body)
+	if share["sharedPostId"].(string) != originalID {
+		t.Errorf("sharedPostId = %v, want %s", share["sharedPostId"], originalID)
+	}
+	if share["visibility"].(string) != "UNIVERSITY" {
+		t.Errorf("share visibility = %v, want UNIVERSITY", share["visibility"])
+	}
+	shared, ok := share["sharedPost"].(map[string]any)
+	if !ok || shared["id"].(string) != originalID || shared["content"].(string) != "original caption" {
+		t.Fatalf("sharedPost = %#v", share["sharedPost"])
+	}
+	// Nested original is depth-1: no sharedPost of its own.
+	if shared["sharedPost"] != nil {
+		t.Errorf("nested sharedPost must be null: %#v", shared["sharedPost"])
+	}
+	shareID := share["id"].(string)
+
+	// Original now reports shareCount=1.
+	status, body = h.request(http.MethodGet, "/posts/"+originalID, "", token)
+	if status != http.StatusOK {
+		t.Fatalf("detail = %d: %s", status, body)
+	}
+	orig := h.postData(t, body)
+	if int(orig["shareCount"].(float64)) != 1 {
+		t.Errorf("shareCount = %v, want 1", orig["shareCount"])
+	}
+	if orig["sharedPostId"] != nil {
+		t.Errorf("original sharedPostId must be null: %v", orig["sharedPostId"])
+	}
+
+	// The share emitted post.created for outbox consumers.
+	var eventCount int
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM "DomainEvent" WHERE "type"='post.created' AND "aggregateId"=$1`,
+		shareID).Scan(&eventCount); err != nil {
+		t.Fatalf("event count: %v", err)
+	}
+	if eventCount != 1 {
+		t.Errorf("post.created events for share = %d, want 1", eventCount)
+	}
+}
+
+func TestShare_Permissions(t *testing.T) {
+	h, token, _ := setupMember(t, "shareperm")
+	status, body := h.createPost(token, `{"content":"pub","visibility":"PUBLIC"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	originalID := h.postData(t, body)["id"].(string)
+
+	// Share of share → 400.
+	status, body = h.request(http.MethodPost, "/posts/"+originalID+"/share", `{"content":"a"}`, token)
+	if status != http.StatusCreated {
+		t.Fatalf("share = %d: %s", status, body)
+	}
+	shareID := h.postData(t, body)["id"].(string)
+	status, body = h.request(http.MethodPost, "/posts/"+shareID+"/share", `{"content":"b"}`, token)
+	if status != http.StatusBadRequest || !strings.Contains(body, "Shares cannot be shared again.") {
+		t.Errorf("share-of-share = %d: %s", status, body)
+	}
+
+	// Outsider with no membership in the original's university → 403.
+	outsider := h.accessToken("outsider-" + uuid.NewString() + "@example.com")
+	status, body = h.request(http.MethodPost, "/posts/"+originalID+"/share", `{"content":"x"}`, outsider)
+	if status != http.StatusForbidden || !strings.Contains(body, "Join the university") {
+		t.Errorf("outsider share = %d: %s", status, body)
+	}
+
+	// Invisible post → 404.
+	otherUni := h.seedUniversity("Other Uni", "other-uni-"+uuid.NewString(), true)
+	otherUser := h.accessToken("otheruser-" + uuid.NewString() + "@example.com")
+	h.joinUniversity(otherUser, otherUni)
+	status, body = h.createPost(otherUser, `{"content":"secret","visibility":"UNIVERSITY"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("other create = %d: %s", status, body)
+	}
+	secretID := h.postData(t, body)["id"].(string)
+	status, body = h.request(http.MethodPost, "/posts/"+secretID+"/share", `{"content":"x"}`, token)
+	if status != http.StatusNotFound {
+		t.Errorf("invisible share = %d: %s", status, body)
+	}
+
+	// Missing post → 404.
+	status, _ = h.request(http.MethodPost, "/posts/"+uuid.NewString()+"/share", `{"content":"x"}`, token)
+	if status != http.StatusNotFound {
+		t.Errorf("missing share = %d, want 404", status)
+	}
+}
+
+func TestShare_DeleteLifecycle(t *testing.T) {
+	h, token, _ := setupMember(t, "sharedel")
+	status, body := h.createPost(token, `{"content":"orig","visibility":"UNIVERSITY"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	originalID := h.postData(t, body)["id"].(string)
+
+	status, body = h.request(http.MethodPost, "/posts/"+originalID+"/share", `{"content":"s1"}`, token)
+	if status != http.StatusCreated {
+		t.Fatalf("share = %d: %s", status, body)
+	}
+	shareID := h.postData(t, body)["id"].(string)
+
+	// Deleting the share decrements the original's count.
+	status, body = h.request(http.MethodDelete, "/posts/"+shareID, "", token)
+	if status != http.StatusOK {
+		t.Fatalf("delete share = %d: %s", status, body)
+	}
+	status, body = h.request(http.MethodGet, "/posts/"+originalID, "", token)
+	if c := int(h.postData(t, body)["shareCount"].(float64)); c != 0 {
+		t.Errorf("shareCount after share delete = %d, want 0", c)
+	}
+
+	// A second share stays when the original is deleted: pointer detaches.
+	status, body = h.request(http.MethodPost, "/posts/"+originalID+"/share", `{"content":"s2"}`, token)
+	if status != http.StatusCreated {
+		t.Fatalf("share2 = %d: %s", status, body)
+	}
+	share2ID := h.postData(t, body)["id"].(string)
+	status, body = h.request(http.MethodDelete, "/posts/"+originalID, "", token)
+	if status != http.StatusOK {
+		t.Fatalf("delete original = %d: %s", status, body)
+	}
+	status, body = h.request(http.MethodGet, "/posts/"+share2ID, "", token)
+	if status != http.StatusOK {
+		t.Fatalf("share2 detail = %d: %s", status, body)
+	}
+	share2 := h.postData(t, body)
+	if share2["sharedPostId"] != nil || share2["sharedPost"] != nil {
+		t.Errorf("share2 after original delete: sharedPostId=%v sharedPost=%v, want nulls",
+			share2["sharedPostId"], share2["sharedPost"])
+	}
+}
+
+func TestShare_NestedVisibilityForCommunityOriginal(t *testing.T) {
+	h, authorToken, uniID := setupMember(t, "sharecom")
+	memberToken := h.accessToken("commember-" + uuid.NewString() + "@example.com")
+	h.joinUniversity(memberToken, uniID)
+	outsiderToken := h.accessToken("comoutsider-" + uuid.NewString() + "@example.com")
+	h.joinUniversity(outsiderToken, uniID)
+
+	comID := h.createCommunity(authorToken, uniID, "Share Club", "share-club-"+uuid.NewString(), "PUBLIC")
+	for _, tok := range []string{authorToken, memberToken} {
+		status, body := h.request(http.MethodPost, "/communities/"+comID+"/join", ``, tok)
+		if status != http.StatusOK {
+			t.Fatalf("join = %d: %s", status, body)
+		}
+	}
+	status, body := h.createPost(authorToken,
+		fmt.Sprintf(`{"content":"members only","visibility":"COMMUNITY","communityId":%q}`, comID))
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	originalID := h.postData(t, body)["id"].(string)
+
+	// Community member shares it; share is university-scoped.
+	status, body = h.request(http.MethodPost, "/posts/"+originalID+"/share",
+		`{"content":"worth joining"}`, memberToken)
+	if status != http.StatusCreated {
+		t.Fatalf("share = %d: %s", status, body)
+	}
+	shareID := h.postData(t, body)["id"].(string)
+
+	// Outsider (same university, not in community): share visible, nested hidden.
+	status, body = h.request(http.MethodGet, "/posts/"+shareID, "", outsiderToken)
+	if status != http.StatusOK {
+		t.Fatalf("outsider detail = %d: %s", status, body)
+	}
+	outView := h.postData(t, body)
+	if outView["sharedPost"] != nil {
+		t.Errorf("outsider must not see nested original: %#v", outView["sharedPost"])
+	}
+	if outView["sharedPostId"].(string) != originalID {
+		t.Errorf("outsider sharedPostId = %v, want pointer kept", outView["sharedPostId"])
+	}
+
+	// Community member sees the nested original.
+	status, body = h.request(http.MethodGet, "/posts/"+shareID, "", memberToken)
+	if status != http.StatusOK {
+		t.Fatalf("member detail = %d: %s", status, body)
+	}
+	memView := h.postData(t, body)
+	shared, ok := memView["sharedPost"].(map[string]any)
+	if !ok || shared["content"].(string) != "members only" {
+		t.Fatalf("member sharedPost = %#v", memView["sharedPost"])
+	}
+}
+
 // helpers that avoid threading an email through extra signatures
 
 var tokenEmails sync.Map
