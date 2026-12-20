@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"campus-hive/backend-go/internal/database"
@@ -55,6 +56,14 @@ func extractHashtags(content string) []string {
 			break
 		}
 	}
+	return out
+}
+
+// sortedHashtags returns a sorted copy so comment API responses share the
+// alphabetical order used by list loaders and post views.
+func sortedHashtags(in []string) []string {
+	out := append([]string(nil), in...)
+	sort.Strings(out)
 	return out
 }
 
@@ -251,6 +260,62 @@ func hashtagsForPosts(ctx context.Context, db *database.DB, postIDs []string) (m
 			return nil, fmt.Errorf("scan hashtag: %w", err)
 		}
 		out[pid] = append(out[pid], name)
+	}
+	return out, rows.Err()
+}
+
+// syncCommentHashtags replaces a comment's hashtag links to match content.
+// Comment hashtags are discovery-only: they never feed trending or
+// Hashtag.postCount (both read PostHashtag exclusively).
+func syncCommentHashtags(ctx context.Context, tx pgx.Tx, commentID, content string) error {
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM "CommentHashtag" WHERE "commentId" = $1`, commentID); err != nil {
+		return fmt.Errorf("clear comment hashtags: %w", err)
+	}
+	for _, name := range extractHashtags(content) {
+		var hashtagID string
+		err := tx.QueryRow(ctx, `
+			INSERT INTO "Hashtag" ("id","name","createdAt")
+			VALUES ($1,$2,NOW())
+			ON CONFLICT ("name") DO UPDATE SET "name" = EXCLUDED."name"
+			RETURNING "id"`,
+			uuid.NewString(), name).Scan(&hashtagID)
+		if err != nil {
+			return fmt.Errorf("upsert comment hashtag %q: %w", name, err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO "CommentHashtag" ("commentId","hashtagId","createdAt")
+			VALUES ($1,$2,NOW())
+			ON CONFLICT DO NOTHING`,
+			commentID, hashtagID); err != nil {
+			return fmt.Errorf("link comment hashtag %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// commentHashtagsFor batch-loads hashtag names for a page of comments.
+func commentHashtagsFor(ctx context.Context, db *database.DB, commentIDs []string) (map[string][]string, error) {
+	out := make(map[string][]string, len(commentIDs))
+	if len(commentIDs) == 0 {
+		return out, nil
+	}
+	rows, err := db.Pool.Query(ctx, `
+		SELECT ch."commentId", h."name"
+		FROM "CommentHashtag" ch
+		JOIN "Hashtag" h ON h."id" = ch."hashtagId"
+		WHERE ch."commentId" = ANY($1)
+		ORDER BY h."name"`, commentIDs)
+	if err != nil {
+		return nil, fmt.Errorf("load comment hashtags: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, name string
+		if err := rows.Scan(&cid, &name); err != nil {
+			return nil, fmt.Errorf("scan comment hashtag: %w", err)
+		}
+		out[cid] = append(out[cid], name)
 	}
 	return out, rows.Err()
 }

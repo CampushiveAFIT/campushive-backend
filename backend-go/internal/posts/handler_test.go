@@ -1945,6 +1945,125 @@ func TestComments_NotFound(t *testing.T) {
 	}
 }
 
+// ─── Comment hashtags ────────────────────────────────────────────────────────
+
+func TestCommentHashtags_SyncedOnCreateEditAndListed(t *testing.T) {
+	h, token, _ := setupMember(t, "chtag")
+	status, body := h.createPost(token, `{"content":"root","visibility":"UNIVERSITY"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	postID := h.postData(t, body)["id"].(string)
+
+	status, body = h.request(http.MethodPost, "/posts/"+postID+"/comments",
+		`{"content":"nice #GoLang and #CampusHive and #GoLang"}`, token)
+	if status != http.StatusCreated {
+		t.Fatalf("comment = %d: %s", status, body)
+	}
+	var created struct {
+		Data struct {
+			ID       string   `json:"id"`
+			Hashtags []string `json:"hashtags"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body), &created); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	got := strings.Join(created.Data.Hashtags, ",")
+	if got != "campushive,golang" {
+		t.Errorf("create hashtags = %q, want campushive,golang", got)
+	}
+	var dbCount int
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM "CommentHashtag" WHERE "commentId" = $1`, created.Data.ID).Scan(&dbCount); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if dbCount != 2 {
+		t.Errorf("CommentHashtag rows = %d, want 2", dbCount)
+	}
+
+	// List returns the same hashtags.
+	status, body = h.request(http.MethodGet, "/posts/"+postID+"/comments", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("list = %d: %s", status, body)
+	}
+	var listed struct {
+		Data struct {
+			Items []struct {
+				ID       string   `json:"id"`
+				Hashtags []string `json:"hashtags"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body), &listed); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if len(listed.Data.Items) != 1 {
+		t.Fatalf("list items = %+v", listed.Data.Items)
+	}
+	joined := strings.Join(listed.Data.Items[0].Hashtags, ",")
+	if joined != "campushive,golang" { // DB loader orders by name
+		t.Errorf("list hashtags = %q, want campushive,golang", joined)
+	}
+
+	// Edit re-syncs (drops removed tags, adds new).
+	status, body = h.request(http.MethodPatch, "/comments/"+created.Data.ID,
+		`{"content":"only #Go now"}`, token)
+	if status != http.StatusOK {
+		t.Fatalf("patch = %d: %s", status, body)
+	}
+	var patched struct {
+		Data struct {
+			Hashtags []string `json:"hashtags"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body), &patched); err != nil {
+		t.Fatalf("decode patch: %v", err)
+	}
+	if strings.Join(patched.Data.Hashtags, ",") != "go" {
+		t.Errorf("patch hashtags = %v, want [go]", patched.Data.Hashtags)
+	}
+	if err := h.db.Pool.QueryRow(context.Background(),
+		`SELECT COUNT(*) FROM "CommentHashtag" WHERE "commentId" = $1`, created.Data.ID).Scan(&dbCount); err != nil {
+		t.Fatalf("count after edit: %v", err)
+	}
+	if dbCount != 1 {
+		t.Errorf("CommentHashtag rows after edit = %d, want 1", dbCount)
+	}
+}
+
+func TestCommentHashtags_ExcludedFromTrendingButSearchable(t *testing.T) {
+	h, token, _ := setupMember(t, "chtag2")
+	status, body := h.createPost(token, `{"content":"root","visibility":"UNIVERSITY"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, body)
+	}
+	postID := h.postData(t, body)["id"].(string)
+	status, body = h.request(http.MethodPost, "/posts/"+postID+"/comments",
+		`{"content":"#threadonly thought"}`, token)
+	if status != http.StatusCreated {
+		t.Fatalf("comment = %d: %s", status, body)
+	}
+
+	// Trending reads PostHashtag exclusively — comment-only tags never appear.
+	status, body = h.request(http.MethodGet, "/hashtags/trending", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("trending = %d: %s", status, body)
+	}
+	if strings.Contains(body, "threadonly") {
+		t.Errorf("trending must not include comment-only hashtag: %s", body)
+	}
+
+	// Search reads the Hashtag table — comment-only tags are discoverable.
+	status, body = h.request(http.MethodGet, "/hashtags?q=threadonly", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("search = %d: %s", status, body)
+	}
+	if !strings.Contains(body, "threadonly") {
+		t.Errorf("search should find comment-only hashtag: %s", body)
+	}
+}
+
 // helpers that avoid threading an email through extra signatures
 
 var tokenEmails sync.Map

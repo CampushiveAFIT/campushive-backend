@@ -446,7 +446,7 @@ func documentUniversityPaths(document *openapi.Document) {
 		Responses:   map[string]any{"201": jsonResponse("Comment."), "404": errorResponse("Post not found/invisible.")},
 	})
 	addDocumentedPath(document, "/posts/{id}/comments", "get", openapi.Operation{
-		Summary: "List post comments (oldest first)", Tags: []string{"posts"}, Security: bearer,
+		Summary: "List post comments (oldest first; each with hashtags[])", Tags: []string{"posts"}, Security: bearer,
 		Responses: map[string]any{"200": jsonResponse("Paginated comments."), "404": errorResponse("Post not found/invisible.")},
 	})
 	addDocumentedPath(document, "/comments/{id}", "patch", openapi.Operation{

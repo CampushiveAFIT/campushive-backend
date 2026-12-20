@@ -55,6 +55,7 @@ type CommentView struct {
 	AuthorID  string     `json:"authorId"`
 	Author    PostAuthor `json:"author"`
 	Content   string     `json:"content"`
+	Hashtags  []string   `json:"hashtags"`
 	DeletedAt *time.Time `json:"deletedAt"`
 	CreatedAt time.Time  `json:"createdAt"`
 	UpdatedAt time.Time  `json:"updatedAt"`

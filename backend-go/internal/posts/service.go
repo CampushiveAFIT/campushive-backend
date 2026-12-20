@@ -980,12 +980,17 @@ func (s *Service) CreateComment(ctx context.Context, viewerID, postID string, re
 			INSERT INTO "DomainEvent" ("id","type","aggregateType","aggregateId","actorId","payload","status","attempts","availableAt","createdAt","updatedAt")
 			VALUES ($1,'post.commented','Post',$2,$3,$4::jsonb,'PENDING',0,$5,$5,$5)`,
 			eventID, postID, viewerID, payload, now)
-		return err
+		if err != nil {
+			return err
+		}
+		return syncCommentHashtags(ctx, tx, commentID, req.Content)
 	})
 	if err != nil {
 		return CommentView{}, err
 	}
-	return commentViewOf(c), nil
+	view := commentViewOf(c)
+	view.Hashtags = sortedHashtags(extractHashtags(req.Content))
+	return view, nil
 }
 
 // ------------------------------------------------------------------ List comments
@@ -1035,6 +1040,22 @@ func (s *Service) ListComments(ctx context.Context, viewerID, postID string, pag
 	for _, c := range paged.Items {
 		items = append(items, commentViewOf(c))
 	}
+	commentIDs := make([]string, 0, len(items))
+	for _, it := range items {
+		commentIDs = append(commentIDs, it.ID)
+	}
+	hashes, err := commentHashtagsFor(ctx, s.db, commentIDs)
+	if err != nil {
+		return httpx.PageResult[CommentView]{}, err
+	}
+	for i := range items {
+		if items[i].Hashtags == nil {
+			items[i].Hashtags = []string{}
+		}
+		if h := hashes[items[i].ID]; len(h) > 0 {
+			items[i].Hashtags = h
+		}
+	}
 	return httpx.PageResult[CommentView]{Items: items, NextCursor: paged.NextCursor}, nil
 }
 
@@ -1061,17 +1082,24 @@ func (s *Service) UpdateComment(ctx context.Context, viewerID, commentID string,
 
 	now := s.now()
 	var updated commentRow
-	err = s.db.Pool.QueryRow(ctx, `
-		UPDATE "Comment" SET "content" = $1, "updatedAt" = $2 WHERE "id" = $3
-		RETURNING "id","postId","authorId","content","deletedAt","createdAt","updatedAt",
-		          (SELECT "displayName" FROM "User" WHERE "id" = "authorId"),
-		          (SELECT "avatarUrl" FROM "User" WHERE "id" = "authorId")`,
-		req.Content, now, commentID,
-	).Scan(&updated.ID, &updated.PostID, &updated.AuthorID, &updated.Content, &updated.DeletedAt, &updated.CreatedAt, &updated.UpdatedAt, &updated.DisplayName, &updated.AvatarURL)
+	err = s.db.InTx(ctx, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `
+			UPDATE "Comment" SET "content" = $1, "updatedAt" = $2 WHERE "id" = $3
+			RETURNING "id","postId","authorId","content","deletedAt","createdAt","updatedAt",
+			          (SELECT "displayName" FROM "User" WHERE "id" = "authorId"),
+			          (SELECT "avatarUrl" FROM "User" WHERE "id" = "authorId")`,
+			req.Content, now, commentID,
+		).Scan(&updated.ID, &updated.PostID, &updated.AuthorID, &updated.Content, &updated.DeletedAt, &updated.CreatedAt, &updated.UpdatedAt, &updated.DisplayName, &updated.AvatarURL); err != nil {
+			return fmt.Errorf("update comment: %w", err)
+		}
+		return syncCommentHashtags(ctx, tx, commentID, req.Content)
+	})
 	if err != nil {
-		return CommentView{}, fmt.Errorf("update comment: %w", err)
+		return CommentView{}, err
 	}
-	return commentViewOf(updated), nil
+	view := commentViewOf(updated)
+	view.Hashtags = sortedHashtags(extractHashtags(req.Content))
+	return view, nil
 }
 
 // ------------------------------------------------------------------ Delete comment
