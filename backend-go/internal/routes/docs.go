@@ -387,7 +387,7 @@ func documentUniversityPaths(document *openapi.Document) {
 
 	// Posts
 	addDocumentedPath(document, "/posts", "post", openapi.Operation{
-		Summary: "Create a post (optional media[] of hosted https URLs)", Tags: []string{"posts"}, Security: bearer,
+		Summary: "Create a post (media[]: {mediaId} of a READY upload, or {url} hosted https)", Tags: []string{"posts"}, Security: bearer,
 		RequestBody: jsonBody("CreatePostRequest"),
 		Responses:   map[string]any{"201": jsonResponse("Post with media[] metadata."), "400": errorResponse("Validation."), "403": errorResponse("No university membership.")},
 	})

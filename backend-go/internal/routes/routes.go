@@ -111,4 +111,5 @@ func Register(api chi.Router, deps httpserver.Dependencies, document *openapi.Do
 	documentUserPaths(document)
 	documentUniversityPaths(document)
 	documentModerationPaths(document)
+	documentMediaPaths(document)
 }

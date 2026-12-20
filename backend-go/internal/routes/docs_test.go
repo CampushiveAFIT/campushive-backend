@@ -15,6 +15,7 @@ func TestOpenAPIErrorResponsesMatchHTTPErrorEnvelope(t *testing.T) {
 	documentUserPaths(document)
 	documentUniversityPaths(document)
 	documentModerationPaths(document)
+	documentMediaPaths(document)
 
 	var spec struct {
 		Paths map[string]map[string]struct {
