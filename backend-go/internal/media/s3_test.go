@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -118,10 +119,11 @@ func TestS3AdapterPresignStatOpenPutDelete(t *testing.T) {
 	}
 	ctx := context.Background()
 	key := "abcdefghijklmnopqrstuvwx12345678"
+	payload := []byte("signed image bytes")
 	grant, err := storage.PresignPut(ctx, PresignPutRequest{
 		Key:         key,
 		ContentType: ContentTypePNG,
-		MaxBytes:    1024,
+		MaxBytes:    int64(len(payload)),
 		ExpiresAt:   time.Now().Add(time.Minute),
 		BaseURL:     "https://media.test",
 	})
@@ -131,7 +133,13 @@ func TestS3AdapterPresignStatOpenPutDelete(t *testing.T) {
 	if grant.Method != http.MethodPut || !strings.Contains(grant.URL, "X-Amz-Signature=") {
 		t.Fatalf("grant = %+v", grant)
 	}
-	payload := []byte("signed image bytes")
+	parsedGrant, err := url.Parse(grant.URL)
+	if err != nil {
+		t.Fatalf("parse presigned URL: %v", err)
+	}
+	if !strings.Contains(parsedGrant.Query().Get("X-Amz-SignedHeaders"), "content-length") {
+		t.Fatalf("presigned headers do not bind the content length: %s", parsedGrant.Query().Get("X-Amz-SignedHeaders"))
+	}
 	request, err := http.NewRequest(http.MethodPut, grant.URL, bytes.NewReader(payload))
 	if err != nil {
 		t.Fatalf("new PUT request: %v", err)

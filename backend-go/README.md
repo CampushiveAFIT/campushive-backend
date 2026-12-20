@@ -108,8 +108,9 @@ Security and lifecycle model:
 
 - Upload keys are random, validated, and never client-chosen. Local upload URLs
   are short-lived HMAC-signed grants bound to key, content type, byte limit and
-  expiry; S3 grants are presigned PUT URLs. Re-uploading an existing object is
-  rejected by the local driver.
+  expiry; S3 grants are presigned PUT URLs bound to the declared content length
+  and type. Clients must upload the original file/blob with the exact declared
+  byte size. Re-uploading an existing object is rejected by the local driver.
 - Completion verifies ownership, active account state, expiry, actual object
   presence/size, magic bytes/content type consistency, pixel/dimension limits,
   and animated image rejection. Invalid uploads are marked `FAILED` and their

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -69,6 +70,7 @@ func (s *S3) PresignPut(ctx context.Context, req PresignPutRequest) (UploadGrant
 	}
 	headers := http.Header{}
 	headers.Set("Content-Type", req.ContentType)
+	headers.Set("Content-Length", strconv.FormatInt(req.MaxBytes, 10))
 	signed, err := s.client.PresignHeader(ctx, http.MethodPut, s.bucket, req.Key, expires, nil, headers)
 	if err != nil {
 		return UploadGrant{}, fmt.Errorf("presign S3 upload: %w", err)
