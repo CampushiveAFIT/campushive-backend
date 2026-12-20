@@ -535,6 +535,9 @@ func (s *Service) Remove(ctx context.Context, viewerID, postID string) (map[stri
 				return err
 			}
 		}
+		if _, err := tx.Exec(ctx, `DELETE FROM "PostMedia" WHERE "postId" = $1`, postID); err != nil {
+			return fmt.Errorf("delete post media: %w", err)
+		}
 		return nil
 	}); err != nil {
 		return nil, err

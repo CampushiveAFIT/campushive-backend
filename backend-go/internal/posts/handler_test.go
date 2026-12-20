@@ -1720,6 +1720,45 @@ func TestMedia_DefaultsToEmptyArrayOnDetailAndList(t *testing.T) {
 	}
 }
 
+// TestMedia_DeletedPostRemovesMediaRows verifies that deleting a post removes
+// its PostMedia rows from storage (media lifecycle integration).
+func TestMedia_DeletedPostRemovesMediaRows(t *testing.T) {
+	h, token, _ := setupMember(t, "mediadel")
+	status, resp := h.createPost(token,
+		`{"content":"with media","visibility":"PUBLIC","media":[
+			{"url":"https://cdn.example.com/a.png","type":"IMAGE"},
+			{"url":"https://cdn.example.com/b.mp4","type":"VIDEO"}
+		]}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create = %d: %s", status, resp)
+	}
+	postID := h.postData(t, resp)["id"].(string)
+
+	// Confirm media exists before deletion.
+	status, resp = h.request(http.MethodGet, "/posts/"+postID, "", token)
+	if status != http.StatusOK {
+		t.Fatalf("detail = %d: %s", status, resp)
+	}
+	if ms := h.postData(t, resp)["media"].([]any); len(ms) != 2 {
+		t.Fatalf("media before delete = %v, want 2", ms)
+	}
+
+	// Delete the post.
+	status, resp = h.request(http.MethodDelete, "/posts/"+postID, "", token)
+	if status != http.StatusOK {
+		t.Fatalf("delete = %d: %s", status, resp)
+	}
+
+	// Verify media rows are gone from storage by querying directly.
+	var mediaCount int
+	if err := h.db.Pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM "PostMedia" WHERE "postId" = $1`, postID).Scan(&mediaCount); err != nil {
+		t.Fatalf("count media: %v", err)
+	}
+	if mediaCount != 0 {
+		t.Errorf("media rows after delete = %d, want 0", mediaCount)
+	}
+}
+
 // ─── Author lists ────────────────────────────────────────────────────────────
 
 func TestListByAuthor_SelfSeesHiddenPostsAndLikedByMe(t *testing.T) {
