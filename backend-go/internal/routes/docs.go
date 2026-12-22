@@ -265,11 +265,15 @@ func documentUserPaths(document *openapi.Document) {
 		Responses: map[string]any{"200": jsonResponse("Current user profile."), "401": errorResponse("Missing or invalid access token.")},
 	})
 	addDocumentedPath(document, "/users/me", "patch", openapi.Operation{
-		Summary:     "Update displayName, bio, or avatarUrl",
+		Summary:     "Update displayName, bio, username, messagingPrivacy, avatarUrl, or avatarMediaId",
 		Tags:        []string{"users"},
 		Security:    bearer,
 		RequestBody: jsonBody("UpdateProfileRequest"),
-		Responses:   map[string]any{"200": jsonResponse("Updated profile.")},
+		Description: "Canonical avatar update endpoint. Send avatarMediaId (UUID of a READY " +
+			"AVATAR upload owned by the caller; the id returned by POST /users/me/avatar-upload/complete) " +
+			"or avatarUrl (legacy direct URL) — never both. Replacing the avatar schedules the " +
+			"previous media asset for purge; avatarUrl and avatarMediaId are cleared together.",
+		Responses: map[string]any{"200": jsonResponse("Updated profile."), "401": errorResponse("Missing or invalid access token."), "422": errorResponse("avatarMediaId is not a READY avatar upload owned by the caller.")},
 	})
 }
 

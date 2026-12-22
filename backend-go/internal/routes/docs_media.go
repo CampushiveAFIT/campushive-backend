@@ -5,9 +5,12 @@ import "campus-hive/backend-go/internal/openapi"
 // documentMediaPaths documents the two-phase media upload contract:
 //  1. POST grant  -> {uploadId, uploadUrl, method, headers, expiresAt, maxBytes}
 //  2. PUT bytes to uploadUrl (public/media storage)
-//  3. POST complete -> UploadView {status: READY, url, width, height, ...}
+//  3. POST complete -> UploadView {status: PROCESSING (202) then READY (200 via GET),
+//     url, width, height, ...} after the async processor finishes
 //
-// Ready uploads attach to posts via media[].mediaId.
+// Ready uploads attach to posts via media[].mediaId. Avatars are NOT attached by
+// complete: completion only validates and queues the asset. The profile is updated
+// exclusively via PATCH /users/me {avatarMediaId} once status=READY (see users docs).
 func documentMediaPaths(document *openapi.Document) {
 	bearer := []map[string][]any{{"access-token": {}}}
 	grantBody := map[string]any{
@@ -108,11 +111,16 @@ func documentMediaPaths(document *openapi.Document) {
 		Responses: map[string]any{"201": jsonResponse("Upload grant (purpose=AVATAR).")},
 	})
 	addDocumentedPath(document, "/users/me/avatar-upload/complete", "post", openapi.Operation{
-		Summary: "Finalize avatar upload and set it as the profile avatar", Tags: []string{"media"}, Security: bearer,
+		Summary: "Finalize avatar upload (validation only; does not change the profile)", Tags: []string{"media"}, Security: bearer,
+		Description: "Marks the upload PROCESSING and queues the avatar transform. " +
+			"Call GET /users/me/avatar-upload/{id} until status=READY, then attach it with " +
+			"PATCH /users/me {\"avatarMediaId\": \"<uploadId>\"}. Completion never mutates User rows.",
 		RequestBody: uploadIDBody,
 		Responses: map[string]any{
-			"200": jsonResponse("UploadView with READY url; avatarUrl updated on the user."),
-			"400": errorResponse("Bytes missing/mismatched or expired."),
+			"200": jsonResponse("UploadView (asset already finalized or FAILED)."),
+			"202": jsonResponse("UploadView with status=PROCESSING; poll GET until READY."),
+			"400": errorResponse("Bytes missing/mismatched or malformed uploadId."),
+			"410": errorResponse("Upload grant expired."),
 		},
 	})
 	addDocumentedPath(document, "/users/me/avatar-upload/{id}", "get", openapi.Operation{
