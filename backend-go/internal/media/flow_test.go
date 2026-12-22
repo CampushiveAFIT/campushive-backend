@@ -13,11 +13,13 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"campus-hive/backend-go/internal/config"
 	"campus-hive/backend-go/internal/database"
+	"campus-hive/backend-go/internal/httpx"
 	"campus-hive/backend-go/internal/media"
 	"campus-hive/backend-go/internal/testutil"
 	"campus-hive/backend-go/internal/users"
@@ -216,8 +218,44 @@ func TestLocalMediaLifecycleOwnershipAndCleanup(t *testing.T) {
 	if err := env.db.Pool.QueryRow(ctx, `SELECT "storageKey" FROM "MediaAsset" WHERE "id"=$1`, view.ID).Scan(&originalKey); err != nil {
 		t.Fatalf("load original key: %v", err)
 	}
+	if _, err := env.local.Stat(ctx, originalKey); err != nil {
+		t.Fatalf("original object should be retained until upload grant expiry, err=%v", err)
+	}
+	var uploadExpiresAt time.Time
+	if err := env.db.Pool.QueryRow(ctx, `SELECT "uploadExpiresAt" FROM "MediaAsset" WHERE "id"=$1`, view.ID).Scan(&uploadExpiresAt); err != nil {
+		t.Fatalf("load upload grant expiry: %v", err)
+	}
+	replayGrant, err := env.local.PresignPut(ctx, media.PresignPutRequest{
+		Key: originalKey, ContentType: "image/png", MaxBytes: view.SizeBytes, ExpiresAt: uploadExpiresAt,
+		BaseURL: env.server.URL + "/api/v1",
+	})
+	if err != nil {
+		t.Fatalf("create replay test grant: %v", err)
+	}
+	replayRequest, err := http.NewRequest(http.MethodPut, replayGrant.URL, bytes.NewReader(imageBytes(t, 80, 40)))
+	if err != nil {
+		t.Fatalf("create replay request: %v", err)
+	}
+	replayRequest.Header.Set("Content-Type", "image/png")
+	replayResponse, err := http.DefaultClient.Do(replayRequest)
+	if err != nil {
+		t.Fatalf("replay completed upload grant: %v", err)
+	}
+	_ = replayResponse.Body.Close()
+	if replayResponse.StatusCode != http.StatusConflict {
+		t.Fatalf("replay completed upload grant status = %d, want 409", replayResponse.StatusCode)
+	}
+
+	if _, err := env.db.Pool.Exec(ctx, `
+		UPDATE "MediaAsset" SET "uploadExpiresAt"=now() - interval '1 second' WHERE "id"=$1`, view.ID); err != nil {
+		t.Fatalf("expire upload grant for cleanup test: %v", err)
+	}
+	processor := media.NewProcessor(env.db, env.local, env.cfg, testutil.TestLogger(t))
+	if err := processor.Sweep(ctx); err != nil {
+		t.Fatalf("sweep expired source object: %v", err)
+	}
 	if _, err := env.local.Stat(ctx, originalKey); !errors.Is(err, media.ErrObjectNotFound) {
-		t.Fatalf("original object should be removed after processing, err=%v", err)
+		t.Fatalf("original object should be removed after grant expiry, err=%v", err)
 	}
 	actions := auditActions(t, env.db, view.ID)
 	for _, action := range []string{"MEDIA_UPLOAD_GRANTED", "MEDIA_UPLOAD_COMPLETED", "MEDIA_PROCESSED"} {
@@ -277,7 +315,7 @@ func TestLocalMediaLifecycleOwnershipAndCleanup(t *testing.T) {
 	if _, err := env.local.Stat(ctx, outputKey); err != nil {
 		t.Fatalf("old output should remain until purge sweep: %v", err)
 	}
-	processor := media.NewProcessor(env.db, env.local, env.cfg, testutil.TestLogger(t))
+	processor = media.NewProcessor(env.db, env.local, env.cfg, testutil.TestLogger(t))
 	if err := processor.Sweep(ctx); err != nil {
 		t.Fatalf("Sweep: %v", err)
 	}
@@ -445,4 +483,81 @@ func (f failingPutStorage) Put(ctx context.Context, key string, reader io.Reader
 		return errors.New("simulated processing storage failure")
 	}
 	return f.Storage.Put(ctx, key, reader, size, contentType)
+}
+
+func TestUploadGrantQuotaSerializesConcurrentRequests(t *testing.T) {
+	env := newMediaEnv(t)
+	ctx := context.Background()
+	owner := createUser(t, env.db)
+
+	type result struct {
+		err error
+	}
+	const attempts = 10
+	results := make(chan result, attempts)
+	var wg sync.WaitGroup
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := env.svc.CreateUpload(ctx, owner, "POST_IMAGE", "image/png", 1, env.server.URL+"/api/v1")
+			results <- result{err: err}
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	created, limited := 0, 0
+	for result := range results {
+		if result.err == nil {
+			created++
+			continue
+		}
+		var apiErr *httpx.APIError
+		if !errors.As(result.err, &apiErr) || apiErr.Status != http.StatusTooManyRequests {
+			t.Fatalf("unexpected grant error: %v", result.err)
+		}
+		limited++
+	}
+	if created != 5 || limited != attempts-5 {
+		t.Fatalf("created=%d limited=%d; want 5 grants and %d quota responses", created, limited, attempts-5)
+	}
+	var pending int
+	if err := env.db.Pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM "MediaAsset"
+		WHERE "ownerId"=$1 AND "status"='PENDING_UPLOAD'`, owner).Scan(&pending); err != nil {
+		t.Fatalf("count pending uploads: %v", err)
+	}
+	if pending != 5 {
+		t.Fatalf("pending uploads = %d, want 5", pending)
+	}
+	if _, err := env.db.Pool.Exec(ctx, `
+		UPDATE "MediaAsset" SET "uploadExpiresAt"=now() - interval '1 second'
+		WHERE "ownerId"=$1 AND "status"='PENDING_UPLOAD'
+		AND "id"=(SELECT "id" FROM "MediaAsset" WHERE "ownerId"=$1 AND "status"='PENDING_UPLOAD' LIMIT 1)`, owner); err != nil {
+		t.Fatalf("expire pending grant: %v", err)
+	}
+	if _, err := env.svc.CreateUpload(ctx, owner, "POST_IMAGE", "image/png", 1, env.server.URL+"/api/v1"); err != nil {
+		t.Fatalf("expired grant should not consume active quota: %v", err)
+	}
+
+	byteLimitedOwner := createUser(t, env.db)
+	videoCfg := env.cfg
+	videoCfg.MaxVideoBytes = 100 * 1024 * 1024
+	videoService := media.NewService(env.db, env.local, videoCfg, testutil.TestLogger(t))
+	for i := 0; i < 2; i++ {
+		if _, err := videoService.CreateUpload(ctx, byteLimitedOwner, "POST_VIDEO", "video/mp4",
+			100*1024*1024, env.server.URL+"/api/v1"); err != nil {
+			t.Fatalf("create byte quota grant %d: %v", i+1, err)
+		}
+	}
+	if _, err := videoService.CreateUpload(ctx, byteLimitedOwner, "POST_VIDEO", "video/mp4",
+		1, env.server.URL+"/api/v1"); err == nil {
+		t.Fatal("grant exceeded the 200 MiB active reservation quota")
+	} else {
+		var apiErr *httpx.APIError
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusTooManyRequests {
+			t.Fatalf("byte quota error = %v, want 429", err)
+		}
+	}
 }

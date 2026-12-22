@@ -19,35 +19,41 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const assetColumns = `"id","ownerId","purpose","status","storageKey","outputKey","thumbnailKey","contentType","sizeBytes","width","height","durationMs","errorCode","uploadExpiresAt","uploadedAt","processingStartedAt","processingAttempts","readyAt","failedAt","deletedAt","purgeAfter","purgedAt","createdAt","updatedAt"`
+const assetColumns = `"id","ownerId","purpose","status","storageKey","outputKey","thumbnailKey","contentType","sizeBytes","width","height","durationMs","errorCode","uploadExpiresAt","uploadedAt","processingStartedAt","processingAttempts","readyAt","failedAt","deletedAt","purgeAfter","purgedAt","createdAt","updatedAt","uploadObjectDeletedAt"`
 
-const assetColumnsM = `m."id",m."ownerId",m."purpose",m."status",m."storageKey",m."outputKey",m."thumbnailKey",m."contentType",m."sizeBytes",m."width",m."height",m."durationMs",m."errorCode",m."uploadExpiresAt",m."uploadedAt",m."processingStartedAt",m."processingAttempts",m."readyAt",m."failedAt",m."deletedAt",m."purgeAfter",m."purgedAt",m."createdAt",m."updatedAt"`
+const assetColumnsM = `m."id",m."ownerId",m."purpose",m."status",m."storageKey",m."outputKey",m."thumbnailKey",m."contentType",m."sizeBytes",m."width",m."height",m."durationMs",m."errorCode",m."uploadExpiresAt",m."uploadedAt",m."processingStartedAt",m."processingAttempts",m."readyAt",m."failedAt",m."deletedAt",m."purgeAfter",m."purgedAt",m."createdAt",m."updatedAt",m."uploadObjectDeletedAt"`
+
+const (
+	maxActiveUploadCount = 5
+	maxActiveUploadBytes = 200 * 1024 * 1024
+)
 
 type Asset struct {
-	ID                  string
-	OwnerID             string
-	Purpose             string
-	Status              string
-	StorageKey          string
-	OutputKey           *string
-	ThumbnailKey        *string
-	ContentType         *string
-	SizeBytes           int64
-	Width               *int
-	Height              *int
-	DurationMs          *int
-	ErrorCode           *string
-	UploadExpiresAt     time.Time
-	UploadedAt          *time.Time
-	ProcessingStartedAt *time.Time
-	ProcessingAttempts  int
-	ReadyAt             *time.Time
-	FailedAt            *time.Time
-	DeletedAt           *time.Time
-	PurgeAfter          *time.Time
-	PurgedAt            *time.Time
-	CreatedAt           time.Time
-	UpdatedAt           time.Time
+	ID                    string
+	OwnerID               string
+	Purpose               string
+	Status                string
+	StorageKey            string
+	OutputKey             *string
+	ThumbnailKey          *string
+	ContentType           *string
+	SizeBytes             int64
+	Width                 *int
+	Height                *int
+	DurationMs            *int
+	ErrorCode             *string
+	UploadExpiresAt       time.Time
+	UploadedAt            *time.Time
+	ProcessingStartedAt   *time.Time
+	ProcessingAttempts    int
+	ReadyAt               *time.Time
+	FailedAt              *time.Time
+	DeletedAt             *time.Time
+	PurgeAfter            *time.Time
+	PurgedAt              *time.Time
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
+	UploadObjectDeletedAt *time.Time
 }
 
 type GrantView struct {
@@ -137,6 +143,7 @@ func scanAsset(row interface{ Scan(...any) error }) (Asset, error) {
 		&a.ContentType, &a.SizeBytes, &a.Width, &a.Height, &a.DurationMs, &a.ErrorCode,
 		&a.UploadExpiresAt, &a.UploadedAt, &a.ProcessingStartedAt, &a.ProcessingAttempts,
 		&a.ReadyAt, &a.FailedAt, &a.DeletedAt, &a.PurgeAfter, &a.PurgedAt, &a.CreatedAt, &a.UpdatedAt,
+		&a.UploadObjectDeletedAt,
 	)
 	return a, err
 }
@@ -169,9 +176,6 @@ func (s *Service) CreateUpload(ctx context.Context, ownerID, purposeInput, conte
 	if s.storage == nil {
 		return GrantView{}, httpx.Internal(errors.New("media storage is not configured"))
 	}
-	if err := s.requireActiveOwner(ctx, ownerID); err != nil {
-		return GrantView{}, err
-	}
 	purpose, contentType, maxBytes, err := validateUploadRequest(purposeInput, contentType, sizeBytes, s.cfg)
 	if err != nil {
 		return GrantView{}, httpx.ValidationMessage(err.Error())
@@ -183,26 +187,61 @@ func (s *Service) CreateUpload(ctx context.Context, ownerID, purposeInput, conte
 	assetID := uuid.NewString()
 	now := s.now()
 	expiresAt := now.Add(time.Duration(s.cfg.UploadTTLSec) * time.Second)
-	if _, err := s.db.Pool.Exec(ctx, `
-		INSERT INTO "MediaAsset" ("id","ownerId","purpose","status","storageKey","contentType","sizeBytes","uploadExpiresAt","createdAt","updatedAt")
-		VALUES ($1,$2,$3,'PENDING_UPLOAD',$4,$5,$6,$7,$8,$8)`,
-		assetID, ownerID, purpose, key, contentType, sizeBytes, expiresAt, now); err != nil {
-		return GrantView{}, fmt.Errorf("create media upload: %w", err)
-	}
 	uploadLimit := sizeBytes
 	if uploadLimit > maxBytes {
 		uploadLimit = maxBytes
 	}
-	grant, err := s.storage.PresignPut(ctx, PresignPutRequest{
-		Key:         key,
-		ContentType: contentType,
-		MaxBytes:    uploadLimit,
-		ExpiresAt:   expiresAt,
-		BaseURL:     baseURL,
+	var grant UploadGrant
+	err = s.db.InTx(ctx, func(tx pgx.Tx) error {
+		var active bool
+		err := tx.QueryRow(ctx, `SELECT "isActive" FROM "User" WHERE "id" = $1 FOR UPDATE`, ownerID).Scan(&active)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && !active) {
+			return httpx.Forbidden("Account is not active.")
+		}
+		if err != nil {
+			return fmt.Errorf("check active account for upload: %w", err)
+		}
+
+		var activeCount int
+		var activeBytes int64
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(*) FILTER (
+				WHERE "status" = 'PROCESSING' OR
+				      ("status" = 'PENDING_UPLOAD' AND "uploadExpiresAt" > $2)
+			), COALESCE(SUM("sizeBytes") FILTER (
+				WHERE "status" = 'PROCESSING' OR "uploadObjectDeletedAt" IS NULL
+			), 0)
+			FROM "MediaAsset"
+			WHERE "ownerId" = $1
+			`,
+			ownerID, now).
+			Scan(&activeCount, &activeBytes); err != nil {
+			return fmt.Errorf("check active upload quota: %w", err)
+		}
+		if activeCount >= maxActiveUploadCount || activeBytes > maxActiveUploadBytes-sizeBytes {
+			return httpx.TooManyRequests("Too many active uploads. Please wait for existing uploads to finish.")
+		}
+
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO "MediaAsset" ("id","ownerId","purpose","status","storageKey","contentType","sizeBytes","uploadExpiresAt","createdAt","updatedAt")
+			VALUES ($1,$2,$3,'PENDING_UPLOAD',$4,$5,$6,$7,$8,$8)`,
+			assetID, ownerID, purpose, key, contentType, sizeBytes, expiresAt, now); err != nil {
+			return fmt.Errorf("create media upload: %w", err)
+		}
+		grant, err = s.storage.PresignPut(ctx, PresignPutRequest{
+			Key:         key,
+			ContentType: contentType,
+			MaxBytes:    uploadLimit,
+			ExpiresAt:   expiresAt,
+			BaseURL:     baseURL,
+		})
+		if err != nil {
+			return fmt.Errorf("presign media upload: %w", err)
+		}
+		return nil
 	})
 	if err != nil {
-		_, _ = s.db.Pool.Exec(context.Background(), `DELETE FROM "MediaAsset" WHERE "id" = $1`, assetID)
-		return GrantView{}, fmt.Errorf("presign media upload: %w", err)
+		return GrantView{}, err
 	}
 	writeMediaAudit(ctx, s.db, ownerID, "MEDIA_UPLOAD_GRANTED", assetID, map[string]any{
 		"purpose": purpose, "contentType": contentType, "sizeBytes": sizeBytes,
@@ -304,7 +343,6 @@ func (s *Service) CompleteUpload(ctx context.Context, ownerID, uploadID string) 
 		_, _ = s.db.Pool.Exec(ctx, `
 			UPDATE "MediaAsset" SET "status"='FAILED', "errorCode"=$2, "failedAt"=$3, "updatedAt"=$3
 			WHERE "id"=$1 AND "status"='PENDING_UPLOAD'`, asset.ID, errorCode, now)
-		_ = s.storage.Delete(context.Background(), asset.StorageKey)
 		writeMediaAudit(ctx, s.db, ownerID, "MEDIA_UPLOAD_REJECTED", asset.ID, map[string]any{"purpose": asset.Purpose}, s.logger)
 		return UploadView{}, httpx.ValidationMessage(validationErr.Error())
 	}
@@ -377,7 +415,7 @@ func (s *Service) DeleteUpload(ctx context.Context, ownerID, uploadID string) (U
 	now := s.now()
 	updated, err := scanAsset(s.db.Pool.QueryRow(ctx, `
 		UPDATE "MediaAsset" SET "status"='DELETED', "deletedAt"=COALESCE("deletedAt",$2),
-		    "purgeAfter"=COALESCE("purgeAfter",$3), "updatedAt"=$2
+		    "purgeAfter"=GREATEST(COALESCE("purgeAfter",$3), "uploadExpiresAt"), "updatedAt"=$2
 		WHERE "id"=$1 AND "ownerId"=$4 AND "status" <> 'DELETED'
 		RETURNING `+assetColumns,
 		asset.ID, now, now.Add(time.Duration(s.cfg.CleanupRetentionSec)*time.Second), ownerID))
@@ -478,7 +516,7 @@ func ScheduleDeleteTx(ctx context.Context, tx pgx.Tx, assetID string, now time.T
 	purgeAfter := now.Add(retention)
 	_, err := tx.Exec(ctx, `
 		UPDATE "MediaAsset"
-		SET "status"='DELETED', "deletedAt"=COALESCE("deletedAt",$2), "purgeAfter"=COALESCE("purgeAfter",$3), "updatedAt"=$2
+		SET "status"='DELETED', "deletedAt"=COALESCE("deletedAt",$2), "purgeAfter"=GREATEST(COALESCE("purgeAfter",$3), "uploadExpiresAt"), "updatedAt"=$2
 		WHERE "id"=$1 AND "status" <> 'DELETED'`, assetID, now, purgeAfter)
 	if err != nil {
 		return fmt.Errorf("schedule media deletion: %w", err)
