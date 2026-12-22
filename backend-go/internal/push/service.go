@@ -3,6 +3,7 @@ package push
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -22,6 +23,7 @@ type Payload struct {
 	Title string `json:"title"`
 	Body  string `json:"body,omitempty"`
 	URL   string `json:"url,omitempty"`
+	Tag   string `json:"tag,omitempty"`
 }
 
 // SubscribeRequest represents a browser PushSubscription JSON object.
@@ -143,11 +145,11 @@ func (s *Service) Unsubscribe(ctx context.Context, userID, endpoint string) erro
 }
 
 // SendToUser delivers a Web Push notification to every active device registered
-// for userID. Best-effort: logs failures and automatically prunes expired
-// endpoints (HTTP 404/410).
-func (s *Service) SendToUser(ctx context.Context, userID string, payload Payload) {
+// for userID. It returns transient delivery errors so an outbox caller can retry
+// and removes expired endpoints (HTTP 404/410).
+func (s *Service) SendToUser(ctx context.Context, userID string, payload Payload) error {
 	if !s.cfg.Enabled() || s.db == nil || s.db.Pool == nil {
-		return
+		return nil
 	}
 
 	rows, err := s.db.Pool.Query(ctx,
@@ -155,27 +157,32 @@ func (s *Service) SendToUser(ctx context.Context, userID string, payload Payload
 		userID)
 	if err != nil {
 		s.logger.Warn("webpush query subscriptions failed", "userId", userID, "error", err)
-		return
+		return fmt.Errorf("query push subscriptions: %w", err)
 	}
-	defer rows.Close()
 
 	var subs []SubscriptionRecord
 	for rows.Next() {
 		var rec SubscriptionRecord
 		if err := rows.Scan(&rec.ID, &rec.Endpoint, &rec.P256dh, &rec.Auth); err != nil {
 			s.logger.Warn("webpush scan subscription failed", "userId", userID, "error", err)
-			continue
+			rows.Close()
+			return fmt.Errorf("scan push subscription: %w", err)
 		}
 		subs = append(subs, rec)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate push subscriptions: %w", err)
+	}
+	rows.Close()
 	if len(subs) == 0 {
-		return
+		return nil
 	}
 
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		s.logger.Warn("webpush marshal payload failed", "error", err)
-		return
+		return fmt.Errorf("marshal push payload: %w", err)
 	}
 
 	opts := &webpush.Options{
@@ -185,6 +192,7 @@ func (s *Service) SendToUser(ctx context.Context, userID string, payload Payload
 		TTL:             300,
 	}
 
+	var deliveryErr error
 	for _, sub := range subs {
 		resp, err := webpush.SendNotificationWithContext(ctx, raw, &webpush.Subscription{
 			Endpoint: sub.Endpoint,
@@ -195,13 +203,21 @@ func (s *Service) SendToUser(ctx context.Context, userID string, payload Payload
 		}, opts)
 		if err != nil {
 			s.logger.Warn("webpush send failed", "userId", userID, "subscriptionId", sub.ID, "error", err)
+			deliveryErr = errors.Join(deliveryErr, fmt.Errorf("send push to subscription %s: %w", sub.ID, err))
 			continue
 		}
-		_ = resp.Body.Close()
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 
 		// 404 Not Found or 410 Gone means the browser revoked the subscription.
 		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-			_, _ = s.db.Pool.Exec(ctx, `DELETE FROM "PushSubscription" WHERE "id" = $1`, sub.ID)
+			if _, err := s.db.Pool.Exec(ctx, `DELETE FROM "PushSubscription" WHERE "id" = $1`, sub.ID); err != nil {
+				deliveryErr = errors.Join(deliveryErr, fmt.Errorf("remove expired push subscription %s: %w", sub.ID, err))
+			}
+		} else if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			deliveryErr = errors.Join(deliveryErr, fmt.Errorf("push provider returned HTTP %d for subscription %s", resp.StatusCode, sub.ID))
 		}
 	}
+	return deliveryErr
 }

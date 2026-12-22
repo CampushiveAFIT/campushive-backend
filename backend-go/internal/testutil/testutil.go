@@ -194,6 +194,9 @@ func StartRedis(t testing.TB) *redisx.Client {
 			t.Fatalf("connect to TEST_REDIS_URL: %v", err)
 		}
 		t.Cleanup(func() { _ = client.Close() })
+		if err := client.Redis().FlushDB(context.Background()).Err(); err != nil {
+			t.Fatalf("flush test redis: %v", err)
+		}
 		return client
 	}
 

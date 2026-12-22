@@ -76,6 +76,51 @@ func (s *Service) blockedUserIDs(ctx context.Context, userID string) (map[string
 	return blocked, rows.Err()
 }
 
+// checkFollowPrivacy enforces the target user's followPrivacy preference:
+// ANYONE - any user can follow
+// FOLLOWERS - only existing followers of the target can follow back
+// UNIVERSITY - only users sharing an active university membership can follow
+func (s *Service) checkFollowPrivacy(ctx context.Context, viewerID, targetID string) error {
+	var privacy string
+	err := s.db.Pool.QueryRow(ctx, `
+		SELECT "followPrivacy" FROM "UserPreference" WHERE "userId" = $1`, targetID).Scan(&privacy)
+	if err != nil {
+		// No preference row exists; default to ANYONE.
+		return nil
+	}
+
+	switch privacy {
+	case "ANYONE":
+		return nil
+	case "FOLLOWERS":
+		var count int
+		if err := s.db.Pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM "Follow" WHERE "followerId" = $1 AND "followingId" = $2`,
+			targetID, viewerID).Scan(&count); err != nil {
+			return fmt.Errorf("check follow back: %w", err)
+		}
+		if count == 0 {
+			return httpx.Forbidden("This account only accepts follows from users it follows.")
+		}
+		return nil
+	case "UNIVERSITY":
+		var count int
+		if err := s.db.Pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM "UniversityMembership" um1
+			JOIN "UniversityMembership" um2 ON um2."universityId" = um1."universityId"
+			WHERE um1."userId" = $1 AND um2."userId" = $2
+			AND um1."status" = 'ACTIVE' AND um2."status" = 'ACTIVE'`, targetID, viewerID).Scan(&count); err != nil {
+			return fmt.Errorf("check university follow privacy: %w", err)
+		}
+		if count == 0 {
+			return httpx.Forbidden("This account only accepts follows from university members.")
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
 // ------------------------------------------------------------------ Follow
 
 func (s *Service) Follow(ctx context.Context, viewerID, targetID string) (map[string]bool, error) {
@@ -91,6 +136,9 @@ func (s *Service) Follow(ctx context.Context, viewerID, targetID string) (map[st
 	}
 	if blocked {
 		return nil, httpx.Forbidden("You cannot follow this user.")
+	}
+	if err := s.checkFollowPrivacy(ctx, viewerID, targetID); err != nil {
+		return nil, err
 	}
 
 	now := s.now()

@@ -88,6 +88,7 @@ func TestLoadFromOverrides(t *testing.T) {
 	env["LOG_LEVEL"] = "debug"
 	env["TRUST_PROXY"] = "2"
 	env["EMAIL_FROM"] = "noreply@test.local"
+	env["MEDIA_SIGNING_SECRET"] = "media-signing-secret"
 
 	cfg, err := LoadFrom(getenvFrom(env))
 	if err != nil {
@@ -124,9 +125,14 @@ func TestLoadFromRequiresSecrets(t *testing.T) {
 		{"empty cors", func(env map[string]string) { env["CORS_ORIGIN"] = " , " }, true},
 		{"bad port", func(env map[string]string) { env["PORT"] = "70000" }, true},
 		{"bad trust proxy", func(env map[string]string) { env["TRUST_PROXY"] = "maybe" }, true},
+		{"missing media signing secret in production", func(env map[string]string) {
+			env["NODE_ENV"] = "production"
+			env["REDIS_URL"] = "redis://127.0.0.1:6379/0"
+		}, true},
 		{"production with redis", func(env map[string]string) {
 			env["NODE_ENV"] = "production"
 			env["REDIS_URL"] = "redis://127.0.0.1:6379/0"
+			env["MEDIA_SIGNING_SECRET"] = "media-signing-secret"
 		}, false},
 	}
 	for _, tc := range cases {
@@ -157,5 +163,95 @@ func TestSecretsNeverPrinted(t *testing.T) {
 	}
 	if cfg.Email.Password != "" {
 		t.Error("email password should be empty when unset")
+	}
+}
+
+func TestLoadMediaConfiguration(t *testing.T) {
+	env := baseEnv()
+	env["MEDIA_STORAGE_DRIVER"] = "s3"
+	env["MEDIA_PUBLIC_BASE_URL"] = "https://api.example.test/api/v1/media-files/"
+	env["MEDIA_UPLOAD_TTL_SEC"] = "300"
+	env["MEDIA_MAX_AVATAR_BYTES"] = "1024"
+	env["MEDIA_MAX_IMAGE_BYTES"] = "2048"
+	env["MEDIA_MAX_VIDEO_BYTES"] = "4096"
+	env["MEDIA_MAX_PIXELS"] = "100000"
+	env["MEDIA_MAX_DIMENSION"] = "1000"
+	env["MEDIA_CLEANUP_RETENTION_SEC"] = "0"
+	env["MEDIA_SWEEP_INTERVAL_SEC"] = "5"
+	env["S3_ENDPOINT"] = "https://s3.example.test"
+	env["S3_REGION"] = "eu-west-1"
+	env["S3_BUCKET"] = "media"
+	env["S3_ACCESS_KEY"] = "access"
+	env["S3_SECRET_KEY"] = "secret"
+	env["S3_FORCE_PATH_STYLE"] = "false"
+	cfg, err := LoadFrom(getenvFrom(env))
+	if err != nil {
+		t.Fatalf("LoadFrom media config: %v", err)
+	}
+	if cfg.Media.Driver != "s3" || cfg.Media.PublicBaseURL != "https://api.example.test/api/v1/media-files" ||
+		cfg.Media.UploadTTLSec != 300 || cfg.Media.MaxAvatarBytes != 1024 || cfg.Media.MaxVideoBytes != 4096 ||
+		cfg.Media.MaxPixels != 100000 || cfg.Media.MaxDimension != 1000 || cfg.Media.CleanupRetentionSec != 0 ||
+		cfg.Media.SweepIntervalSec != 5 {
+		t.Fatalf("unexpected media config: %+v", cfg.Media)
+	}
+	if cfg.Media.S3.Endpoint != "https://s3.example.test" || cfg.Media.S3.Bucket != "media" || cfg.Media.S3.ForcePathStyle {
+		t.Fatalf("unexpected S3 config: %+v", cfg.Media.S3)
+	}
+}
+
+func TestLoadMediaValidation(t *testing.T) {
+	base := func() map[string]string {
+		env := baseEnv()
+		env["S3_ENDPOINT"] = "https://s3.example.test"
+		env["S3_BUCKET"] = "media"
+		env["S3_ACCESS_KEY"] = "access"
+		env["S3_SECRET_KEY"] = "secret"
+		return env
+	}
+	cases := []struct {
+		name   string
+		mutate func(map[string]string)
+	}{
+		{"unknown driver", func(env map[string]string) { env["MEDIA_STORAGE_DRIVER"] = "gcs" }},
+		{"s3 missing endpoint", func(env map[string]string) { env["MEDIA_STORAGE_DRIVER"] = "s3"; delete(env, "S3_ENDPOINT") }},
+		{"s3 missing bucket", func(env map[string]string) { env["MEDIA_STORAGE_DRIVER"] = "s3"; delete(env, "S3_BUCKET") }},
+		{"s3 missing access key", func(env map[string]string) { env["MEDIA_STORAGE_DRIVER"] = "s3"; delete(env, "S3_ACCESS_KEY") }},
+		{"s3 missing secret key", func(env map[string]string) { env["MEDIA_STORAGE_DRIVER"] = "s3"; delete(env, "S3_SECRET_KEY") }},
+		{"zero upload ttl", func(env map[string]string) { env["MEDIA_UPLOAD_TTL_SEC"] = "0" }},
+		{"negative retention", func(env map[string]string) { env["MEDIA_CLEANUP_RETENTION_SEC"] = "-1" }},
+		{"zero sweep interval", func(env map[string]string) { env["MEDIA_SWEEP_INTERVAL_SEC"] = "0" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := base()
+			tc.mutate(env)
+			if _, err := LoadFrom(getenvFrom(env)); err == nil {
+				t.Fatal("expected media config validation error")
+			}
+		})
+	}
+}
+
+func TestProductionS3RequiresHTTPS(t *testing.T) {
+	env := baseEnv()
+	env["NODE_ENV"] = "production"
+	env["REDIS_URL"] = "redis://127.0.0.1:6379/0"
+	env["MEDIA_SIGNING_SECRET"] = "media-signing-secret"
+	env["MEDIA_STORAGE_DRIVER"] = "s3"
+	env["S3_ENDPOINT"] = "http://s3.example.test"
+	env["S3_BUCKET"] = "media"
+	env["S3_ACCESS_KEY"] = "access"
+	env["S3_SECRET_KEY"] = "secret"
+	if _, err := LoadFrom(getenvFrom(env)); err == nil {
+		t.Fatal("expected production HTTP S3 endpoint to be rejected")
+	}
+
+	env["S3_ENDPOINT"] = "https://s3.example.test"
+	cfg, err := LoadFrom(getenvFrom(env))
+	if err != nil {
+		t.Fatalf("LoadFrom HTTPS endpoint: %v", err)
+	}
+	if !cfg.Media.S3.RequireTLS {
+		t.Fatal("production S3 config must require TLS")
 	}
 }

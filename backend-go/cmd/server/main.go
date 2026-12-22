@@ -13,11 +13,13 @@ import (
 	"campus-hive/backend-go/internal/database"
 	"campus-hive/backend-go/internal/httpserver"
 	"campus-hive/backend-go/internal/logging"
+	"campus-hive/backend-go/internal/media"
 	"campus-hive/backend-go/internal/migrations"
 	"campus-hive/backend-go/internal/outbox"
+	"campus-hive/backend-go/internal/push"
 	"campus-hive/backend-go/internal/ratelimit"
-	"campus-hive/backend-go/internal/redisx"
 	"campus-hive/backend-go/internal/realtime"
+	"campus-hive/backend-go/internal/redisx"
 )
 
 func main() {
@@ -66,14 +68,23 @@ func run() error {
 
 	limiter := ratelimit.New(redisClient.Redis(), logger)
 
+	mediaStorage, err := media.NewStorage(cfg.Media)
+	if err != nil {
+		return fmt.Errorf("init media storage: %w", err)
+	}
+	mediaProcessor := media.NewProcessor(db, mediaStorage, cfg.Media, logger)
+
 	// Create token service for JWT verification
 	tokenService := auth.NewTokenService(cfg.JWT)
 
 	// Create realtime (Socket.IO) server
-	realtimeServer := realtime.NewServer(cfg, tokenService, logger)
+	realtimeServer := realtime.NewServerWithDisconnectBus(
+		cfg, tokenService, logger, db, realtime.NewRedisDisconnectBus(redisClient.Redis()),
+	)
 
-	// Create outbox processor
-	outboxProcessor := outbox.NewProcessor(db, realtimeServer, logger)
+	// Share Web Push delivery with the notification outbox processor.
+	pushService := push.NewService(db, cfg.WebPush, logger)
+	outboxProcessor := outbox.NewProcessor(db, realtimeServer, logger, pushService)
 
 	server := httpserver.New(httpserver.Options{
 		Config:         cfg,
@@ -83,10 +94,14 @@ func run() error {
 		Limiter:        limiter,
 		RegisterRoutes: registerRoutes,
 		Realtime:       realtimeServer,
+		MediaStorage:   mediaStorage,
 	})
 
 	// Start realtime server background goroutine
 	go realtimeServer.Start(rootCtx)
+	if err := realtimeServer.WaitReady(rootCtx); err != nil {
+		return fmt.Errorf("start realtime disconnect subscriber: %w", err)
+	}
 
 	// Start outbox processor background goroutine
 	pollInterval := time.Duration(cfg.OutboxPollInterval) * time.Millisecond
@@ -94,6 +109,7 @@ func run() error {
 		pollInterval = 2 * time.Second
 	}
 	go outboxProcessor.Run(rootCtx, pollInterval, 100)
+	go mediaProcessor.Run(rootCtx, time.Second)
 
 	return server.Run(rootCtx)
 }

@@ -33,7 +33,7 @@ func (h *Handler) Register(router chi.Router, tokens *TokenService) {
 			Post("/email/verify/request", h.requestEmailVerification)
 		auth.Post("/email/verify/confirm", h.confirmEmailVerification)
 		auth.Post("/logout", h.logout)
-		auth.With(identity.Authenticate(tokens)).Post("/password/change", h.changePassword)
+		auth.With(identity.Authenticate(NewActiveAccountVerifier(tokens, h.service.db))).Post("/password/change", h.changePassword)
 	})
 }
 

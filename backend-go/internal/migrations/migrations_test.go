@@ -96,7 +96,11 @@ func TestEmbeddedUpMigrationsMatchLegacyPrismaSQL(t *testing.T) {
 		legacyPath := filepath.Join(legacyDir, version+"_"+title, "migration.sql")
 		legacy, err := os.ReadFile(legacyPath)
 		if err != nil {
-			t.Errorf("missing legacy migration for %s: %v", name, err)
+			// New Go-only migrations do not need a Prisma counterpart.
+			if os.IsNotExist(err) {
+				continue
+			}
+			t.Errorf("read legacy migration for %s: %v", name, err)
 			continue
 		}
 		embedded, err := readEmbedded(name)
@@ -155,13 +159,17 @@ func TestLatestVersionMatchesLegacyTimestamps(t *testing.T) {
 	}
 	sort.Strings(embeddedVersions)
 
-	if len(embeddedVersions) != len(legacyVersions) {
-		t.Fatalf("migration count mismatch: embedded=%d legacy=%d", len(embeddedVersions), len(legacyVersions))
+	if len(embeddedVersions) < len(legacyVersions) {
+		t.Fatalf("embedded migration count = %d, legacy count = %d", len(embeddedVersions), len(legacyVersions))
 	}
-	for i := range legacyVersions {
-		if embeddedVersions[i] != legacyVersions[i] {
-			t.Errorf("migration %d: embedded=%s legacy=%s", i, embeddedVersions[i], legacyVersions[i])
+	legacyIndex := 0
+	for _, version := range embeddedVersions {
+		if legacyIndex < len(legacyVersions) && version == legacyVersions[legacyIndex] {
+			legacyIndex++
 		}
+	}
+	if legacyIndex != len(legacyVersions) {
+		t.Errorf("legacy migration sequence missing from embedded migrations")
 	}
 }
 
@@ -196,7 +204,8 @@ func TestMigrationsApplyToVirginDatabase(t *testing.T) {
 		"User", "RefreshToken", "University", "UniversityMembership", "Community",
 		"CommunityMembership", "Follow", "Block", "Post", "Like", "Comment",
 		"Event", "Ticket", "DomainEvent", "Notification", "NotificationPreference",
-		"Conversation", "ConversationMember", "Message",
+		"Conversation", "ConversationMember", "Message", "Report", "AuditLog",
+		"Bookmark", "Hashtag", "PostHashtag", "PostMention", "PostMedia", "MediaAsset",
 	} {
 		if !contains(schema.Tables, table) {
 			t.Errorf("missing table %q after migration", table)
@@ -207,8 +216,18 @@ func TestMigrationsApplyToVirginDatabase(t *testing.T) {
 			t.Errorf("%q must not be treated as application schema", table)
 		}
 	}
-	if len(schema.Enums) != 17 {
-		t.Errorf("enum count = %d, want 17", len(schema.Enums))
+	if len(schema.Enums) != 20 {
+		t.Errorf("enum count = %d, want 20", len(schema.Enums))
+	}
+	var messagingPrivacyDefault string
+	if err := openPool(t, databaseURL).QueryRow(ctx, `
+		SELECT column_default FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'User' AND column_name = 'messagingPrivacy'
+	`).Scan(&messagingPrivacyDefault); err != nil {
+		t.Fatalf("load messaging privacy default: %v", err)
+	}
+	if !strings.Contains(messagingPrivacyDefault, "FOLLOWERS") {
+		t.Errorf("messagingPrivacy default = %q, want FOLLOWERS", messagingPrivacyDefault)
 	}
 
 	allSchemaObjects := append(append([]string{}, schema.Constraints...), schema.Indexes...)

@@ -22,19 +22,51 @@ type EventSummaryView struct {
 }
 
 // PostView is the public projection of a Post row.
+// authorId/eventId/deletedAt are additive flat fields for clients that do not
+// nest author/event objects; they stay consistent with the nested shapes.
 type PostView struct {
-	ID           string            `json:"id"`
-	Author       PostAuthor        `json:"author"`
-	UniversityID string            `json:"universityId"`
-	CommunityID  *string           `json:"communityId"`
-	Content      string            `json:"content"`
-	Visibility   string            `json:"visibility"`
-	LikeCount    int               `json:"likeCount"`
-	CommentCount int               `json:"commentCount"`
-	LikedByMe    bool              `json:"likedByMe"`
-	Event        *EventSummaryView `json:"event"`
-	CreatedAt    time.Time         `json:"createdAt"`
-	UpdatedAt    time.Time         `json:"updatedAt"`
+	ID             string                `json:"id"`
+	AuthorID       string                `json:"authorId"`
+	Author         PostAuthor            `json:"author"`
+	UniversityID   string                `json:"universityId"`
+	CommunityID    *string               `json:"communityId"`
+	EventID        *string               `json:"eventId"`
+	Content        string                `json:"content"`
+	Visibility     string                `json:"visibility"`
+	LikeCount      int                   `json:"likeCount"`
+	CommentCount   int                   `json:"commentCount"`
+	ShareCount     int                   `json:"shareCount"`
+	SharedPostID   *string               `json:"sharedPostId"`
+	SharedPost     *SharedPostView       `json:"sharedPost"`
+	LikedByMe      bool                  `json:"likedByMe"`
+	BookmarkedByMe bool                  `json:"bookmarkedByMe"`
+	Hashtags       []string              `json:"hashtags"`
+	Mentions       []MentionView         `json:"mentions"`
+	Media          []MediaAttachmentView `json:"media"`
+	Event          *EventSummaryView     `json:"event"`
+	DeletedAt      *time.Time            `json:"deletedAt"`
+	CreatedAt      time.Time             `json:"createdAt"`
+	UpdatedAt      time.Time             `json:"updatedAt"`
+}
+
+// SharedPostView is the nested original rendered inside a share. It is a
+// depth-1 projection: never carries its own sharedPost, event, or
+// viewer-scoped flags. Rendered only when the viewer may view the original.
+type SharedPostView struct {
+	ID           string                `json:"id"`
+	AuthorID     string                `json:"authorId"`
+	Author       PostAuthor            `json:"author"`
+	UniversityID string                `json:"universityId"`
+	CommunityID  *string               `json:"communityId"`
+	Content      string                `json:"content"`
+	Visibility   string                `json:"visibility"`
+	LikeCount    int                   `json:"likeCount"`
+	CommentCount int                   `json:"commentCount"`
+	Hashtags     []string              `json:"hashtags"`
+	Media        []MediaAttachmentView `json:"media"`
+	DeletedAt    *time.Time            `json:"deletedAt"`
+	CreatedAt    time.Time             `json:"createdAt"`
+	UpdatedAt    time.Time             `json:"updatedAt"`
 }
 
 // CommentView is the public projection of a Comment row. It mirrors the
@@ -46,6 +78,7 @@ type CommentView struct {
 	AuthorID  string     `json:"authorId"`
 	Author    PostAuthor `json:"author"`
 	Content   string     `json:"content"`
+	Hashtags  []string   `json:"hashtags"`
 	DeletedAt *time.Time `json:"deletedAt"`
 	CreatedAt time.Time  `json:"createdAt"`
 	UpdatedAt time.Time  `json:"updatedAt"`
@@ -78,11 +111,15 @@ type postRow struct {
 	EventLocation     *string
 	EventStatus       *string
 	EventVisibility   *string
+	// Share columns: sharedPostId is nil for original posts and non-shares.
+	SharedPostID *string
+	ShareCount   int
 }
 
 // postColumns lists the Post row plus its joined author and event summary.
 // The caller must join "User" u and left-join "Event" e.
 const postColumns = `p."id",p."authorId",p."universityId",p."communityId",p."content",p."visibility",p."likeCount",p."commentCount",p."deletedAt",p."createdAt",p."updatedAt",` +
+	`p."sharedPostId",p."shareCount",` +
 	`u."displayName",u."avatarUrl",` +
 	`e."id",e."organizerId",e."universityId",e."communityId",e."title",e."startsAt",e."endsAt",e."location",e."status",e."visibility"`
 
@@ -96,6 +133,7 @@ func scanPostRow(row interface{ Scan(...any) error }) (postRow, error) {
 	err := row.Scan(
 		&p.ID, &p.AuthorID, &p.UniversityID, &p.CommunityID, &p.Content,
 		&p.Visibility, &p.LikeCount, &p.CommentCount, &p.DeletedAt, &p.CreatedAt, &p.UpdatedAt,
+		&p.SharedPostID, &p.ShareCount,
 		&p.AuthorDisplayName, &p.AuthorAvatarURL,
 		&p.EventID, &p.EventOrganizerID, &p.EventUniversityID, &p.EventCommunityID, &p.EventTitle,
 		&p.EventStartsAt, &p.EventEndsAt, &p.EventLocation, &p.EventStatus, &p.EventVisibility,
@@ -103,24 +141,34 @@ func scanPostRow(row interface{ Scan(...any) error }) (postRow, error) {
 	return p, err
 }
 
-func toPostView(p postRow, likedByMe bool, vctx ViewerContext) PostView {
+func toPostView(p postRow, likedByMe, bookmarkedByMe bool, vctx ViewerContext) PostView {
 	return PostView{
-		ID: p.ID,
+		ID:       p.ID,
+		AuthorID: p.AuthorID,
 		Author: PostAuthor{
 			ID:          p.AuthorID,
 			DisplayName: p.AuthorDisplayName,
 			AvatarURL:   p.AuthorAvatarURL,
 		},
-		UniversityID: p.UniversityID,
-		CommunityID:  p.CommunityID,
-		Content:      p.Content,
-		Visibility:   p.Visibility,
-		LikeCount:    p.LikeCount,
-		CommentCount: p.CommentCount,
-		LikedByMe:    likedByMe,
-		Event:        eventSummaryOf(p, vctx),
-		CreatedAt:    p.CreatedAt,
-		UpdatedAt:    p.UpdatedAt,
+		UniversityID:   p.UniversityID,
+		CommunityID:    p.CommunityID,
+		EventID:        p.EventID,
+		Content:        p.Content,
+		Visibility:     p.Visibility,
+		LikeCount:      p.LikeCount,
+		CommentCount:   p.CommentCount,
+		ShareCount:     p.ShareCount,
+		SharedPostID:   p.SharedPostID,
+		SharedPost:     nil,
+		LikedByMe:      likedByMe,
+		BookmarkedByMe: bookmarkedByMe,
+		Hashtags:       []string{},
+		Mentions:       []MentionView{},
+		Media:          []MediaAttachmentView{},
+		Event:          eventSummaryOf(p, vctx),
+		DeletedAt:      p.DeletedAt,
+		CreatedAt:      p.CreatedAt,
+		UpdatedAt:      p.UpdatedAt,
 	}
 }
 

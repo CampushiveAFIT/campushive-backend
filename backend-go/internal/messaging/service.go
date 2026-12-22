@@ -76,6 +76,64 @@ func blockedEitherWayTx(ctx context.Context, tx pgx.Tx, a, b string) (bool, erro
 	return found, nil
 }
 
+// canInitiateDirectTx applies the recipient's current messaging privacy when a
+// direct conversation is first created. Existing conversations bypass this
+// check so a privacy change does not strand legitimate conversation history.
+func canInitiateDirectTx(ctx context.Context, tx pgx.Tx, senderID, recipientID string) (bool, error) {
+	// Lock both account rows in a stable order so privacy/suspension updates
+	// cannot race conversation creation and reciprocal requests cannot deadlock.
+	rows, err := tx.Query(ctx, `SELECT "id", "isActive", "messagingPrivacy"::text FROM "User"
+		WHERE "id" IN ($1,$2) ORDER BY "id" FOR SHARE`, senderID, recipientID)
+	if err != nil {
+		return false, fmt.Errorf("load messaging participants: %w", err)
+	}
+	activeByID := make(map[string]bool, 2)
+	privacy := ""
+	for rows.Next() {
+		var id, userPrivacy string
+		var active bool
+		if err := rows.Scan(&id, &active, &userPrivacy); err != nil {
+			rows.Close()
+			return false, err
+		}
+		activeByID[id] = active
+		if id == recipientID {
+			privacy = userPrivacy
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return false, err
+	}
+	rows.Close()
+	if len(activeByID) != 2 {
+		return false, fmt.Errorf("messaging participant not found")
+	}
+	senderActive, recipientActive := activeByID[senderID], activeByID[recipientID]
+	if !senderActive || !recipientActive {
+		return false, nil
+	}
+	switch privacy {
+	case "ANYONE":
+		return true, nil
+	case "FOLLOWERS":
+		var follows bool
+		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM "Follow" WHERE "followerId"=$1 AND "followingId"=$2)`, recipientID, senderID).Scan(&follows)
+		return follows, err
+	case "UNIVERSITY":
+		var sharesUniversity bool
+		err = tx.QueryRow(ctx, `SELECT EXISTS(
+			SELECT 1 FROM "UniversityMembership" sender
+			JOIN "UniversityMembership" recipient ON recipient."universityId"=sender."universityId"
+			WHERE sender."userId"=$1 AND recipient."userId"=$2
+			AND sender."status"='ACTIVE' AND recipient."status"='ACTIVE'
+		)`, senderID, recipientID).Scan(&sharesUniversity)
+		return sharesUniversity, err
+	default:
+		return false, fmt.Errorf("unknown messaging privacy %q", privacy)
+	}
+}
+
 // membershipOrThrow verifies that viewerID is a member of conversationID,
 // returning a 404 if not found (indistinguishable from non-existence).
 func (s *Service) membershipOrThrow(ctx context.Context, viewerID, conversationID string) error {
@@ -220,6 +278,13 @@ func (s *Service) GetOrCreateDirect(ctx context.Context, viewerID, targetID stri
 		}
 		if blocked {
 			return httpx.NewError(http.StatusForbidden, httpx.CodeForbidden, "You cannot message this user.")
+		}
+		allowed, err := canInitiateDirectTx(ctx, tx, viewerID, targetID)
+		if err != nil {
+			return fmt.Errorf("check messaging privacy: %w", err)
+		}
+		if !allowed {
+			return httpx.NewError(http.StatusForbidden, httpx.CodeForbidden, "This user does not accept new conversations from you.")
 		}
 
 		newID := uuid.New().String()
@@ -547,6 +612,16 @@ func (s *Service) SendMessage(ctx context.Context, viewerID, conversationID, cli
 	// Create new message in a transaction.
 	var created messageRow
 	txErr := s.db.InTx(ctx, func(tx pgx.Tx) error {
+		// Re-check account state in the write transaction to close the race with
+		// suspension between authentication and message insertion. Historical
+		// conversations remain readable, but suspended users cannot send.
+		var senderActive bool
+		if err := tx.QueryRow(ctx, `SELECT "isActive" FROM "User" WHERE "id"=$1 FOR SHARE`, viewerID).Scan(&senderActive); err != nil {
+			return fmt.Errorf("load sender account state: %w", err)
+		}
+		if !senderActive {
+			return httpx.NewError(http.StatusForbidden, httpx.CodeForbidden, "Suspended accounts cannot send messages.")
+		}
 		// Find peer within transaction.
 		var peerID string
 		err := tx.QueryRow(ctx, `

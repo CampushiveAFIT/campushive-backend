@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -11,14 +12,24 @@ import (
 )
 
 const (
-	DefaultPort          = 3000
-	DefaultAccessTTLSec  = 900
-	DefaultRefreshTTLDay = 30
-	DefaultEmailPort     = 587
-	DefaultEmailFrom     = "noreply@campushive.com"
-	DefaultVAPIDSubject  = "mailto:noreply@campushive.com"
-	DefaultCORSOrigin    = "http://localhost:5173"
-	DefaultTrustProxy    = "loopback"
+	DefaultPort                     = 3000
+	DefaultAccessTTLSec             = 900
+	DefaultRefreshTTLDay            = 30
+	DefaultEmailPort                = 587
+	DefaultEmailFrom                = "noreply@campushive.com"
+	DefaultVAPIDSubject             = "mailto:noreply@campushive.com"
+	DefaultCORSOrigin               = "http://localhost:5173"
+	DefaultTrustProxy               = "loopback"
+	DefaultMediaDriver              = "local"
+	DefaultMediaLocalDir            = "var/media"
+	DefaultMediaUploadTTLSec        = 600
+	DefaultMediaMaxAvatarBytes      = 5 * 1024 * 1024
+	DefaultMediaMaxImageBytes       = 10 * 1024 * 1024
+	DefaultMediaMaxVideoBytes       = 100 * 1024 * 1024
+	DefaultMediaMaxPixels           = 16000000
+	DefaultMediaMaxDimension        = 8192
+	DefaultMediaCleanupRetentionSec = 24 * 60 * 60
+	DefaultMediaSweepIntervalSec    = 60
 )
 
 type JWTCfg struct {
@@ -42,6 +53,32 @@ type WebPushCfg struct {
 	Subject    string
 }
 
+type S3Cfg struct {
+	Endpoint       string
+	Region         string
+	Bucket         string
+	AccessKey      string
+	SecretKey      string
+	ForcePathStyle bool
+	RequireTLS     bool
+}
+
+type MediaCfg struct {
+	Driver              string
+	LocalDir            string
+	SigningSecret       string
+	PublicBaseURL       string
+	UploadTTLSec        int
+	MaxAvatarBytes      int64
+	MaxImageBytes       int64
+	MaxVideoBytes       int64
+	MaxPixels           int64
+	MaxDimension        int
+	CleanupRetentionSec int
+	SweepIntervalSec    int
+	S3                  S3Cfg
+}
+
 func (w WebPushCfg) Enabled() bool {
 	return w.PublicKey != "" && w.PrivateKey != ""
 }
@@ -61,6 +98,7 @@ type Config struct {
 	LogLevel           string
 	MaxBodyBytes       int64
 	OutboxPollInterval int
+	Media              MediaCfg
 }
 
 var ttlPattern = regexp.MustCompile(`(?i)^\s*(\d+)\s*([smhd])?\s*$`)
@@ -183,6 +221,30 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 		MaxBodyBytes:       int64(parseIntDefault(getenv("MAX_BODY_BYTES"), 1024*1024)),
 		OutboxPollInterval: parseIntDefault(getenv("OUTBOX_POLL_INTERVAL_MS"), 2000),
 	}
+	signingSecret := strings.TrimSpace(getenv("MEDIA_SIGNING_SECRET"))
+	cfg.Media = MediaCfg{
+		Driver:              strings.ToLower(envOr(getenv, "MEDIA_STORAGE_DRIVER", DefaultMediaDriver)),
+		LocalDir:            envOr(getenv, "MEDIA_LOCAL_DIR", DefaultMediaLocalDir),
+		SigningSecret:       signingSecret,
+		PublicBaseURL:       strings.TrimRight(envOr(getenv, "MEDIA_PUBLIC_BASE_URL", fmt.Sprintf("http://localhost:%d/api/v1/media-files", cfg.Port)), "/"),
+		UploadTTLSec:        parseIntDefault(getenv("MEDIA_UPLOAD_TTL_SEC"), DefaultMediaUploadTTLSec),
+		MaxAvatarBytes:      int64(parseIntDefault(getenv("MEDIA_MAX_AVATAR_BYTES"), DefaultMediaMaxAvatarBytes)),
+		MaxImageBytes:       int64(parseIntDefault(getenv("MEDIA_MAX_IMAGE_BYTES"), DefaultMediaMaxImageBytes)),
+		MaxVideoBytes:       int64(parseIntDefault(getenv("MEDIA_MAX_VIDEO_BYTES"), DefaultMediaMaxVideoBytes)),
+		MaxPixels:           int64(parseIntDefault(getenv("MEDIA_MAX_PIXELS"), DefaultMediaMaxPixels)),
+		MaxDimension:        parseIntDefault(getenv("MEDIA_MAX_DIMENSION"), DefaultMediaMaxDimension),
+		CleanupRetentionSec: parseIntDefault(getenv("MEDIA_CLEANUP_RETENTION_SEC"), DefaultMediaCleanupRetentionSec),
+		SweepIntervalSec:    parseIntDefault(getenv("MEDIA_SWEEP_INTERVAL_SEC"), DefaultMediaSweepIntervalSec),
+		S3: S3Cfg{
+			Endpoint:       strings.TrimSpace(getenv("S3_ENDPOINT")),
+			Region:         strings.TrimSpace(getenv("S3_REGION")),
+			Bucket:         strings.TrimSpace(getenv("S3_BUCKET")),
+			AccessKey:      strings.TrimSpace(getenv("S3_ACCESS_KEY")),
+			SecretKey:      strings.TrimSpace(getenv("S3_SECRET_KEY")),
+			ForcePathStyle: parseBoolDefault(getenv("S3_FORCE_PATH_STYLE"), true),
+			RequireTLS:     strings.EqualFold(cfg.NodeEnv, "production"),
+		},
+	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -226,6 +288,32 @@ func (c Config) Validate() error {
 		if origin == "*" {
 			return fmt.Errorf("CORS_ORIGIN must not be '*' for credentialed authentication")
 		}
+	}
+	switch c.Media.Driver {
+	case "", "local":
+	case "s3":
+		if c.Media.S3.Endpoint == "" || c.Media.S3.Bucket == "" || c.Media.S3.AccessKey == "" || c.Media.S3.SecretKey == "" {
+			return fmt.Errorf("S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY and S3_SECRET_KEY are required when MEDIA_STORAGE_DRIVER=s3")
+		}
+		if c.IsProduction() {
+			endpoint, err := url.Parse(c.Media.S3.Endpoint)
+			if err != nil || endpoint.Scheme != "https" || endpoint.Host == "" ||
+				endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" ||
+				(endpoint.Path != "" && endpoint.Path != "/") {
+				return fmt.Errorf("S3_ENDPOINT must be an HTTPS origin in production")
+			}
+		}
+	default:
+		return fmt.Errorf("MEDIA_STORAGE_DRIVER must be local or s3, got %q", c.Media.Driver)
+	}
+	if c.Media.UploadTTLSec < 1 || c.Media.MaxAvatarBytes < 1 || c.Media.MaxImageBytes < 1 || c.Media.MaxVideoBytes < 1 || c.Media.MaxPixels < 1 || c.Media.MaxDimension < 1 {
+		return fmt.Errorf("media limits must be positive")
+	}
+	if c.Media.CleanupRetentionSec < 0 || c.Media.SweepIntervalSec < 1 {
+		return fmt.Errorf("media cleanup settings must be positive")
+	}
+	if c.IsProduction() && c.Media.SigningSecret == "" {
+		return fmt.Errorf("MEDIA_SIGNING_SECRET is required in production")
 	}
 	return nil
 }

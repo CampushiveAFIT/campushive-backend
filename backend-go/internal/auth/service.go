@@ -134,113 +134,91 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (Result, 
 		return Result{}, fmt.Errorf("lookup refresh token: %w", err)
 	}
 
-	// Reuse detection: a revoked token that has a successor means the token was
-	// replayed, so the whole family is burned.
-	if record.RevokedAt != nil {
-		if record.ReplacedByTokenID != nil {
-			s.revokeFamily(ctx, record.FamilyID)
-		}
-		return Result{}, revokedToken()
-	}
-	if !record.ExpiresAt.After(s.now()) {
-		return Result{}, expiredToken("Refresh token has expired.")
-	}
-
-	user, err := users.ScanUser(s.db.Pool.QueryRow(ctx,
-		`SELECT `+users.UserColumns+` FROM "User" WHERE "id" = $1`, record.UserID))
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return Result{}, invalidCredentials("Account is no longer active.")
-		}
-		return Result{}, fmt.Errorf("lookup user: %w", err)
-	}
-	if !user.IsActive {
-		return Result{}, invalidCredentials("Account is no longer active.")
-	}
-
-	// Atomic claim: the conditional update serialises concurrent rotations and
-	// exactly one request can flip the token from live to revoked.
-	rotated, err := s.claimAndRotate(ctx, record)
-	if err != nil {
-		return Result{}, err
-	}
-	if !rotated.won {
-		return Result{}, s.resolveLostRotation(ctx, digest)
-	}
-
-	accessToken, err := s.tokens.SignAccessToken(user.ID, string(user.Role))
-	if err != nil {
-		return Result{}, fmt.Errorf("sign access token: %w", err)
-	}
-	return Result{User: users.ToSafeUser(user), AccessToken: accessToken, RefreshToken: rotated.raw}, nil
-}
-
-type rotation struct {
-	won bool
-	raw string
-}
-
-func (s *Service) claimAndRotate(ctx context.Context, record refreshTokenRecord) (rotation, error) {
 	now := s.now()
-	var won bool
-	var raw string
-	err := s.db.InTx(ctx, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx,
-			`UPDATE "RefreshToken" SET "revokedAt" = $1
-			 WHERE "tokenHash" = $2 AND "revokedAt" IS NULL AND "expiresAt" > $1`,
-			now, record.TokenHash)
-		if err != nil {
-			return fmt.Errorf("claim refresh token: %w", err)
+	var result Result
+	var resultErr error
+	err = s.db.InTx(ctx, func(tx pgx.Tx) error {
+		// Suspension locks the user before revoking refresh tokens. Refresh must
+		// take the same locks in the same order so it either commits first and is
+		// revoked by suspension, or observes the inactive account and stops.
+		user, err := users.ScanUser(tx.QueryRow(ctx,
+			`SELECT `+users.UserColumns+` FROM "User" WHERE "id" = $1 FOR SHARE`, record.UserID))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return invalidCredentials("Account is no longer active.")
 		}
-		if tag.RowsAffected() != 1 {
-			won = false
+		if err != nil {
+			return fmt.Errorf("lock refresh-token account: %w", err)
+		}
+
+		current, err := scanRefreshToken(tx.QueryRow(ctx, `
+			SELECT "id", "userId", "tokenHash", "familyId", "replacedByTokenId", "expiresAt", "revokedAt"
+			FROM "RefreshToken" WHERE "tokenHash" = $1 FOR UPDATE`, digest))
+		if errors.Is(err, pgx.ErrNoRows) {
+			resultErr = revokedToken()
 			return nil
 		}
+		if err != nil {
+			return fmt.Errorf("lock refresh token: %w", err)
+		}
+		if current.UserID != record.UserID {
+			resultErr = revokedToken()
+			return nil
+		}
+		if current.RevokedAt != nil {
+			if current.ReplacedByTokenID != nil {
+				if _, err := tx.Exec(ctx,
+					`UPDATE "RefreshToken" SET "revokedAt" = $1 WHERE "familyId" = $2 AND "revokedAt" IS NULL`,
+					now, current.FamilyID); err != nil {
+					return fmt.Errorf("revoke reused refresh-token family: %w", err)
+				}
+			}
+			resultErr = revokedToken()
+			return nil
+		}
+		if !current.ExpiresAt.After(now) {
+			resultErr = expiredToken("Refresh token has expired.")
+			return nil
+		}
+		if !user.IsActive {
+			return invalidCredentials("Account is no longer active.")
+		}
+
 		next, err := s.tokens.NewRefreshToken()
 		if err != nil {
 			return err
 		}
-		var createdID string
-		if err := tx.QueryRow(ctx, `
+		accessToken, err := s.tokens.SignAccessToken(user.ID, string(user.Role))
+		if err != nil {
+			return fmt.Errorf("sign access token: %w", err)
+		}
+		nextID := uuid.NewString()
+		if _, err := tx.Exec(ctx, `
 			INSERT INTO "RefreshToken" ("id", "userId", "tokenHash", "familyId", "expiresAt", "createdAt", "lastUsedAt")
-			VALUES ($1, $2, $3, $4, $5, $6, $6)
-			RETURNING "id"`,
-			uuid.NewString(), record.UserID, next.Digest, record.FamilyID, next.ExpiresAt, now,
-		).Scan(&createdID); err != nil {
+			VALUES ($1, $2, $3, $4, $5, $6, $6)`,
+			nextID, user.ID, next.Digest, current.FamilyID, next.ExpiresAt, now); err != nil {
 			return fmt.Errorf("insert successor refresh token: %w", err)
 		}
-		if _, err := tx.Exec(ctx,
-			`UPDATE "RefreshToken" SET "replacedByTokenId" = $1 WHERE "id" = $2`,
-			createdID, record.ID,
-		); err != nil {
-			return fmt.Errorf("link successor refresh token: %w", err)
+		tag, err := tx.Exec(ctx, `
+			UPDATE "RefreshToken"
+			SET "revokedAt" = $1, "replacedByTokenId" = $2
+			WHERE "id" = $3 AND "revokedAt" IS NULL`,
+			now, nextID, current.ID)
+		if err != nil {
+			return fmt.Errorf("revoke rotated refresh token: %w", err)
 		}
-		won = true
-		raw = next.Raw
+		if tag.RowsAffected() != 1 {
+			return errors.New("refresh token changed while locked")
+		}
+		result = Result{User: users.ToSafeUser(user), AccessToken: accessToken, RefreshToken: next.Raw}
 		return nil
 	})
 	if err != nil {
-		return rotation{}, err
+		return Result{}, err
 	}
-	return rotation{won: won, raw: raw}, nil
-}
-
-// resolveLostRotation classifies the failure after losing the rotation race.
-func (s *Service) resolveLostRotation(ctx context.Context, digest string) error {
-	current, err := s.findRefreshToken(ctx, digest)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return revokedToken()
-		}
-		return fmt.Errorf("lookup refresh token: %w", err)
+	if resultErr != nil {
+		return Result{}, resultErr
 	}
-	if current.RevokedAt != nil {
-		if current.ReplacedByTokenID != nil {
-			s.revokeFamily(ctx, current.FamilyID)
-		}
-		return revokedToken()
-	}
-	return expiredToken("Refresh token has expired.")
+	return result, nil
 }
 
 func (s *Service) Logout(ctx context.Context, rawRefreshToken string) (bool, error) {
@@ -473,12 +451,11 @@ func (s *Service) findRefreshToken(ctx context.Context, digest string) (refreshT
 	return record, err
 }
 
-func (s *Service) revokeFamily(ctx context.Context, familyID string) {
-	if _, err := s.db.Pool.Exec(ctx,
-		`UPDATE "RefreshToken" SET "revokedAt" = $1 WHERE "familyId" = $2 AND "revokedAt" IS NULL`,
-		s.now(), familyID); err != nil {
-		s.logger.Error("revoke refresh token family", "familyId", familyID, "error", err.Error())
-	}
+func scanRefreshToken(row pgx.Row) (refreshTokenRecord, error) {
+	var record refreshTokenRecord
+	err := row.Scan(&record.ID, &record.UserID, &record.TokenHash, &record.FamilyID,
+		&record.ReplacedByTokenID, &record.ExpiresAt, &record.RevokedAt)
+	return record, err
 }
 
 type execer interface {
@@ -494,21 +471,38 @@ func revokeAllForUser(ctx context.Context, executor execer, userID string, now t
 }
 
 func (s *Service) issueSession(ctx context.Context, user users.User) (Result, error) {
-	accessToken, err := s.tokens.SignAccessToken(user.ID, string(user.Role))
-	if err != nil {
-		return Result{}, fmt.Errorf("sign access token: %w", err)
-	}
-	next, err := s.tokens.NewRefreshToken()
+	var result Result
+	err := s.db.InTx(ctx, func(tx pgx.Tx) error {
+		current, err := users.ScanUser(tx.QueryRow(ctx,
+			`SELECT `+users.UserColumns+` FROM "User" WHERE "id" = $1 FOR SHARE`, user.ID))
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && !current.IsActive {
+			return invalidCredentials("Invalid credentials.")
+		}
+		if err != nil {
+			return fmt.Errorf("lock session account: %w", err)
+		}
+
+		accessToken, err := s.tokens.SignAccessToken(current.ID, string(current.Role))
+		if err != nil {
+			return fmt.Errorf("sign access token: %w", err)
+		}
+		next, err := s.tokens.NewRefreshToken()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO "RefreshToken" ("id", "userId", "tokenHash", "familyId", "expiresAt", "createdAt")
+			VALUES ($1, $2, $3, $4, $5, $6)`,
+			uuid.NewString(), current.ID, next.Digest, uuid.NewString(), next.ExpiresAt, s.now()); err != nil {
+			return fmt.Errorf("insert refresh token: %w", err)
+		}
+		result = Result{User: users.ToSafeUser(current), AccessToken: accessToken, RefreshToken: next.Raw}
+		return nil
+	})
 	if err != nil {
 		return Result{}, err
 	}
-	if _, err := s.db.Pool.Exec(ctx, `
-		INSERT INTO "RefreshToken" ("id", "userId", "tokenHash", "familyId", "expiresAt", "createdAt")
-		VALUES ($1, $2, $3, $4, $5, $6)`,
-		uuid.NewString(), user.ID, next.Digest, uuid.NewString(), next.ExpiresAt, s.now()); err != nil {
-		return Result{}, fmt.Errorf("insert refresh token: %w", err)
-	}
-	return Result{User: users.ToSafeUser(user), AccessToken: accessToken, RefreshToken: next.Raw}, nil
+	return result, nil
 }
 
 func (s *Service) issueEmailVerification(ctx context.Context, user users.User) {
